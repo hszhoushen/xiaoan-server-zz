@@ -873,7 +873,6 @@ class ConnectionHandler:
         tool_calls_list = []  # 格式: [{"id": "", "name": "", "arguments": ""}]
         content_arguments = ""
         self.client_abort = False
-        emotion_flag = True
         try:
             for response in llm_responses:
                 if self.client_abort:
@@ -896,13 +895,8 @@ class ConnectionHandler:
                 else:
                     content = response
 
-                # 在llm回复中获取情绪表情，一轮对话只在开头获取一次
-                if emotion_flag and content is not None and content.strip():
-                    asyncio.run_coroutine_threadsafe(
-                        textUtils.get_emotion(self, content),
-                        self.loop,
-                    )
-                    emotion_flag = False
+                # 为避免下位机重复触发动作，不再发送独立情绪消息，
+                # 统一由 send_action_state 在每轮末尾发送一次动作状态。
 
                 if content is not None and len(content) > 0:
                     if not tool_call_flag:
@@ -1006,6 +1000,11 @@ class ConnectionHandler:
             text_buff = "".join(response_message)
             self.tts_MessageText = text_buff
             self.dialogue.put(Message(role="assistant", content=text_buff))
+            if depth == 0:
+                asyncio.run_coroutine_threadsafe(
+                    textUtils.send_action_state(self, query, text_buff),
+                    self.loop,
+                )
         if depth == 0:
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
@@ -1035,6 +1034,11 @@ class ConnectionHandler:
                 text = result.response if result.response else result.result
                 self.tts.tts_one_sentence(self, ContentType.TEXT, content_detail=text)
                 self.dialogue.put(Message(role="assistant", content=text))
+                if depth == 0 and text:
+                    asyncio.run_coroutine_threadsafe(
+                        textUtils.send_action_state(self, None, text),
+                        self.loop,
+                    )
             elif result.action == Action.REQLLM:
                 # 收集需要 LLM 处理的工具
                 need_llm_tools.append((result, tool_call_data))
