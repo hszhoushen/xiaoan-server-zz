@@ -1,8 +1,8 @@
 // UI controller module
-import { loadConfig, saveConfig } from '../config/manager.js?v=0205';
-import { getAudioPlayer } from '../core/audio/player.js?v=0205';
-import { getAudioRecorder } from '../core/audio/recorder.js?v=0205';
-import { getWebSocketHandler } from '../core/network/websocket.js?v=0205';
+import { loadConfig, saveConfig } from '../config/manager.js?v=0318';
+import { getAudioPlayer } from '../core/audio/player.js?v=0318';
+import { getAudioRecorder } from '../core/audio/recorder.js?v=0318';
+import { getWebSocketHandler } from '../core/network/websocket.js?v=0318';
 
 // UI controller class
 class UIController {
@@ -225,17 +225,37 @@ class UIController {
         }
 
         // Chat input event listener
-        const chatIpt = document.getElementById('chatIpt');
-        if (chatIpt) {
+        const messageInput = document.getElementById('messageInput');
+        const sendBtn = document.getElementById('sendBtn');
+
+        const sendCurrentText = () => {
+            if (!messageInput) return;
+            const text = (messageInput.value || '').trim();
+            if (!text) return;
+
             const wsHandler = getWebSocketHandler();
-            chatIpt.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    if (e.target.value) {
-                        wsHandler.sendTextMessage(e.target.value);
-                        e.target.value = '';
-                        return;
-                    }
+            const sent = wsHandler.sendTextMessage(text);
+            if (!sent) {
+                this.addChatMessage('发送失败：连接不可用，请先重新拨号。', false);
+                return;
+            }
+
+            this.addChatMessage(text, true);
+            messageInput.value = '';
+        };
+
+        if (messageInput) {
+            messageInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                    e.preventDefault();
+                    sendCurrentText();
                 }
+            });
+        }
+
+        if (sendBtn) {
+            sendBtn.addEventListener('click', () => {
+                sendCurrentText();
             });
         }
 
@@ -619,8 +639,10 @@ class UIController {
             const isConnected = await wsHandler.connect();
 
             if (isConnected) {
+                this.addChatMessage('已连接服务器，可以开始对话。', false);
+
                 // Check microphone availability (check again after connection)
-                const { checkMicrophoneAvailability } = await import('../core/audio/recorder.js?v=0205');
+                const { checkMicrophoneAvailability } = await import('../core/audio/recorder.js?v=0318');
                 const micAvailable = await checkMicrophoneAvailability();
 
                 if (!micAvailable) {
@@ -644,7 +666,7 @@ class UIController {
 
                 this.hideModal('settingsModal');
             } else {
-                throw new Error('OTA连接失败');
+                throw new Error('WebSocket连接失败，请检查8000端口或OTA配置');
             }
         } catch (error) {
             console.error('Connection error details:', {

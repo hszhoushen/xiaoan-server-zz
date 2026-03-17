@@ -16,6 +16,7 @@ from core.utils.util import (
     check_vad_update,
     check_asr_update,
     filter_sensitive_info,
+    sanitize_tool_name,
 )
 from typing import Dict, Any
 from collections import deque
@@ -31,6 +32,7 @@ from core.utils.dialogue import Message, Dialogue
 from core.providers.asr.dto.dto import InterfaceType
 from core.handle.textHandle import handleTextMessage
 from core.providers.tools.unified_tool_handler import UnifiedToolHandler
+from core.providers.tools.device_mcp import call_mcp_tool
 from plugins_func.loadplugins import auto_import_modules
 from plugins_func.register import Action
 from core.auth import AuthenticationError
@@ -40,9 +42,7 @@ from config.logger import setup_logging, build_module_string, create_connection_
 from config.manage_api_client import DeviceNotFoundException, DeviceBindException
 from core.utils.prompt_manager import PromptManager
 from core.utils.voiceprint_provider import VoiceprintProvider
-from core.utils.util import get_system_error_response
 from core.utils import textUtils
-
 
 TAG = __name__
 
@@ -78,7 +78,7 @@ class ConnectionHandler:
 
         self.read_config_from_api = self.config.get("read_config_from_api", False)
 
-        self.websocket: websockets.ServerConnection | None = None
+        self.websocket = None
         self.headers = None
         self.device_id = None
         self.client_ip = None
@@ -87,7 +87,8 @@ class ConnectionHandler:
         self.max_output_size = 0
         self.chat_history_conf = 0
         self.audio_format = "opus"
-        self.sample_rate = 24000  # 默认采样率，从客户端 hello 消息中动态更新
+        # 某些ASR/TTS流程会读取连接级采样率，默认16k避免属性缺失
+        self.sample_rate = 16000
 
         # 客户端状态相关
         self.client_abort = False
@@ -133,9 +134,9 @@ class ConnectionHandler:
         # 所以涉及到ASR的变量，需要在这里定义，属于connection的私有变量
         self.asr_audio = []
         self.asr_audio_queue = queue.Queue()
-        self.current_speaker = None  # 存储当前说话人
 
         # llm相关变量
+        self.llm_finish_task = True
         self.dialogue = Dialogue()
 
         # tts相关变量
@@ -161,6 +162,9 @@ class ConnectionHandler:
 
         # {"mcp":true} 表示启用MCP功能
         self.features = None
+        # 陪伴机器人动作联动控制
+        self.last_companion_action_ts = 0.0
+        self.dialogue_motion_runtime = textUtils.init_dialogue_motion_runtime()
 
         # 标记连接是否来自MQTT
         self.conn_from_mqtt_gateway = False
@@ -168,7 +172,11 @@ class ConnectionHandler:
         # 初始化提示词管理器
         self.prompt_manager = PromptManager(self.config, self.logger)
 
-    async def handle_connection(self, ws: websockets.ServerConnection):
+        # 知识库强制检索配置（按智能体）
+        if "knowledge_force" not in self.config:
+            self.config["knowledge_force"] = {"enabled": False}
+
+    async def handle_connection(self, ws):
         try:
             # 获取运行中的事件循环（必须在异步上下文中）
             self.loop = asyncio.get_running_loop()
@@ -206,10 +214,6 @@ class ConnectionHandler:
 
             self.welcome_msg = self.config["xiaozhi"]
             self.welcome_msg["session_id"] = self.session_id
-
-            # 从配置中读取采样率
-            self.sample_rate = self.welcome_msg["audio_params"]["sample_rate"]
-            self.logger.bind(tag=TAG).info(f"配置输出音频采样率为: {self.sample_rate}")
 
             # 在后台初始化配置和组件（完全不阻塞主循环）
             asyncio.create_task(self._background_initialize())
@@ -251,9 +255,7 @@ class ConnectionHandler:
                         loop = asyncio.new_event_loop()
                         asyncio.set_event_loop(loop)
                         loop.run_until_complete(
-                            self.memory.save_memory(
-                                self.dialogue.dialogue, self.session_id
-                            )
+                            self.memory.save_memory(self.dialogue.dialogue)
                         )
                     except Exception as e:
                         self.logger.bind(tag=TAG).error(f"保存记忆失败: {e}")
@@ -439,9 +441,11 @@ class ConnectionHandler:
             if self.tts is None:
                 self.tts = self._initialize_tts()
             # 打开语音合成通道
-            asyncio.run_coroutine_threadsafe(
+            tts_open_future = asyncio.run_coroutine_threadsafe(
                 self.tts.open_audio_channels(self), self.loop
             )
+            tts_open_future.result(timeout=5)
+            self.logger.bind(tag=TAG).info("TTS音频通道已打开")
             if self.need_bind:
                 self.bind_completed_event.set()
                 return
@@ -469,9 +473,11 @@ class ConnectionHandler:
             # 初始化声纹识别
             self._initialize_voiceprint()
             # 打开语音识别通道
-            asyncio.run_coroutine_threadsafe(
+            asr_open_future = asyncio.run_coroutine_threadsafe(
                 self.asr.open_audio_channels(self), self.loop
             )
+            asr_open_future.result(timeout=5)
+            self.logger.bind(tag=TAG).info("ASR音频通道已打开")
 
             """加载记忆"""
             self._initialize_memory()
@@ -652,7 +658,19 @@ class ConnectionHandler:
                     "functions"
                 ] = plugin_from_server.keys()
         if private_config.get("prompt", None) is not None:
-            self.config["prompt"] = private_config["prompt"]
+            cleaned_prompt, prompt_force_kb = self._extract_force_kb_switch(
+                private_config["prompt"]
+            )
+            self.config["prompt"] = cleaned_prompt
+            if prompt_force_kb is not None:
+                self.config["knowledge_force"]["enabled"] = prompt_force_kb
+                self.logger.bind(tag=TAG).info(
+                    f"按智能体知识库强制开关: {'开启' if prompt_force_kb else '关闭'}"
+                )
+
+        # 兼容将来从manager-api直接下发knowledge_force配置
+        if private_config.get("knowledge_force", None) is not None:
+            self.config["knowledge_force"] = private_config["knowledge_force"]
         # 获取声纹信息
         if private_config.get("voiceprint", None) is not None:
             self.config["voiceprint"] = private_config["voiceprint"]
@@ -696,6 +714,96 @@ class ConnectionHandler:
             self.intent = modules["intent"]
         if modules.get("memory", None) is not None:
             self.memory = modules["memory"]
+
+    def _extract_force_kb_switch(self, prompt_text):
+        """
+        从systemPrompt中提取按智能体知识库开关。
+        支持写法:
+        - #force_kb:on
+        - #force_kb:off
+        """
+        if not isinstance(prompt_text, str):
+            return prompt_text, None
+
+        force_kb = None
+        cleaned_lines = []
+        for raw_line in prompt_text.splitlines():
+            line = raw_line.strip().lower()
+            if line in {"#force_kb:on", "#force_kb:true", "#force_kb:1"}:
+                force_kb = True
+                continue
+            if line in {"#force_kb:off", "#force_kb:false", "#force_kb:0"}:
+                force_kb = False
+                continue
+            cleaned_lines.append(raw_line)
+
+        cleaned_prompt = "\n".join(cleaned_lines).strip()
+        return cleaned_prompt, force_kb
+
+    def _should_force_kb_search(self):
+        if self.intent_type != "function_call":
+            return False
+        if not self.func_handler or not self.loop:
+            return False
+        # 测试页客户端默认关闭强制知识库，避免连通性测试被检索耗时影响
+        client_id = (self.headers or {}).get("client-id", "")
+        if client_id == "web_test_client":
+            return False
+        return bool(self.config.get("knowledge_force", {}).get("enabled", False))
+
+    def _get_force_kb_tool_names(self):
+        """
+        获取当前智能体可用的知识库检索工具名（search_from_xxx）。
+        """
+        plugin_config = self.config.get("plugins", {})
+        if not isinstance(plugin_config, dict):
+            return []
+        return [name for name in plugin_config.keys() if name.startswith("search_from_")]
+
+    def _inject_forced_kb_context(self, query):
+        """
+        按智能体开关强制执行知识库检索，将结果作为tool上下文注入本轮对话。
+        """
+        if not self._should_force_kb_search():
+            return
+        if not query or not isinstance(query, str):
+            return
+
+        kb_tools = self._get_force_kb_tool_names()
+        if not kb_tools:
+            self.logger.bind(tag=TAG).warning(
+                "已开启强制知识库检索，但当前智能体未绑定知识库插件"
+            )
+            return
+
+        context_parts = []
+        for tool_name in kb_tools:
+            function_call_data = {
+                "name": tool_name,
+                "id": str(uuid.uuid4().hex),
+                "arguments": {"question": query},
+            }
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    self.func_handler.handle_llm_function_call(self, function_call_data),
+                    self.loop,
+                )
+                result = future.result(timeout=4)
+                if result and result.action == Action.REQLLM and result.result:
+                    context_parts.append(f"[{tool_name}]\n{result.result}")
+                elif result and result.action == Action.RESPONSE and result.response:
+                    context_parts.append(f"[{tool_name}]\n{result.response}")
+            except Exception as e:
+                self.logger.bind(tag=TAG).warning(
+                    f"强制知识库检索失败: tool={tool_name}, error={e}"
+                )
+
+        if context_parts:
+            merged_context = "# 知识库检索结果（强制模式）\n\n" + "\n\n".join(context_parts)
+            self.dialogue.put(Message(role="tool", content=merged_context))
+            self.logger.bind(tag=TAG).debug(
+                f"已注入强制知识库上下文，工具数量: {len(context_parts)}"
+            )
 
     def _initialize_memory(self):
         if self.memory is None:
@@ -793,14 +901,168 @@ class ConnectionHandler:
         # 更新系统prompt至上下文
         self.dialogue.update_system_message(self.prompt)
 
+    def _get_companion_action_config(self):
+        cfg = self.config.get("companion_action", {})
+        return cfg if isinstance(cfg, dict) else {}
+
+    def _is_dialogue_motion_enabled(self):
+        """网页参数开关：优先读取dialogue_motion.enabled，兼容旧字段companion_action.enabled"""
+        motion_cfg = self.config.get("dialogue_motion", {})
+        if isinstance(motion_cfg, dict) and "enabled" in motion_cfg:
+            return bool(motion_cfg.get("enabled"))
+
+        companion_cfg = self._get_companion_action_config()
+        if "enabled" in companion_cfg:
+            return bool(companion_cfg.get("enabled"))
+
+        return False
+
+    def _should_emit_action_label(self):
+        """是否通过 llm 消息输出动作文案（如：挥手/开心）"""
+        motion_cfg = self.config.get("dialogue_motion", {})
+        if isinstance(motion_cfg, dict) and "emit_action_label" in motion_cfg:
+            return bool(motion_cfg.get("emit_action_label"))
+        return True
+
+    def _should_emit_llm_text(self):
+        """是否额外输出 llm 正文到前端。默认关闭，避免与 tts.sentence_start 重复。"""
+        # 强制开启：优先保证前端可见完整文本回复
+        # 重复渲染交给前端去重处理
+        return True
+
+    def _resolve_companion_action(self, emotion):
+        """根据情绪映射动作配置，返回(tool_name, args, action_name)"""
+        if not self._is_dialogue_motion_enabled():
+            return None
+
+        cfg = self._get_companion_action_config()
+        if not isinstance(cfg, dict):
+            return None
+
+        emotion_tool_map = cfg.get("emotion_tool_map", {})
+        if not isinstance(emotion_tool_map, dict):
+            return None
+
+        action_cfg = emotion_tool_map.get(emotion) or emotion_tool_map.get("default")
+        if not isinstance(action_cfg, dict):
+            return None
+
+        tool_name = action_cfg.get("tool")
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return None
+
+        args = action_cfg.get("args", {})
+        if not isinstance(args, dict):
+            args = {}
+
+        action_name = action_cfg.get("name", tool_name)
+        return tool_name, args, action_name
+
+    def _resolve_mcp_tool_name(self, tool_name):
+        """同时兼容原始tool名和sanitize后的tool名"""
+        if not hasattr(self, "mcp_client") or not self.mcp_client:
+            return None
+        if self.mcp_client.has_tool(tool_name):
+            return tool_name
+        sanitized_name = sanitize_tool_name(tool_name)
+        if self.mcp_client.has_tool(sanitized_name):
+            return sanitized_name
+        return None
+
+    async def _send_companion_action_event(
+        self, emotion, action_name, tool_name, state, error=None
+    ):
+        # 强制关闭 action 事件通道，避免客户端将 action 与 llm 动作文案重复渲染
+        return
+
+        message = {
+            "type": "action",
+            "session_id": self.session_id,
+            "source": "emotion",
+            "emotion": emotion,
+            "action": action_name,
+            "tool": tool_name,
+            "state": state,
+        }
+        if error:
+            message["error"] = error
+
+        try:
+            await self.websocket.send(json.dumps(message, ensure_ascii=False))
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(f"发送动作事件失败: {e}")
+
+    async def trigger_companion_action(self, emotion):
+        """触发陪伴机器人动作：优先调用设备MCP工具，同时发送动作事件"""
+        action_plan = self._resolve_companion_action(emotion)
+        if not action_plan:
+            return
+
+        cfg = self._get_companion_action_config()
+        now = time.time()
+        cooldown = float(cfg.get("cooldown_seconds", 1.2))
+        if now - self.last_companion_action_ts < cooldown:
+            return
+        self.last_companion_action_ts = now
+
+        tool_name, args, action_name = action_plan
+        state = "planned"
+        error = None
+
+        if (
+            isinstance(self.features, dict)
+            and self.features.get("mcp")
+            and hasattr(self, "mcp_client")
+            and self.mcp_client
+        ):
+            try:
+                if await self.mcp_client.is_ready():
+                    resolved_tool_name = self._resolve_mcp_tool_name(tool_name)
+                    if resolved_tool_name:
+                        timeout_seconds = int(cfg.get("tool_timeout_seconds", 6))
+                        await call_mcp_tool(
+                            self,
+                            self.mcp_client,
+                            resolved_tool_name,
+                            args,
+                            timeout=timeout_seconds,
+                        )
+                        state = "executed"
+                        tool_name = resolved_tool_name
+                    else:
+                        state = "tool_not_found"
+                else:
+                    state = "mcp_not_ready"
+            except Exception as e:
+                state = "failed"
+                error = str(e)
+                self.logger.bind(tag=TAG).warning(
+                    f"触发陪伴机器人动作失败: emotion={emotion}, tool={tool_name}, error={e}"
+                )
+        else:
+            state = "mcp_unsupported"
+
+        await self._send_companion_action_event(
+            emotion, action_name, tool_name, state, error
+        )
+
     def chat(self, query, depth=0):
         if query is not None:
             self.logger.bind(tag=TAG).info(f"大模型收到用户消息: {query}")
+        llm_start_ts = time.time()
+        first_chunk_logged = False
+        llm_chunk_count = 0
+        llm_non_empty_chunk_count = 0
+        llm_text_char_count = 0
+        first_non_empty_preview_logged = False
 
         # 为最顶层时新建会话ID和发送FIRST请求
         if depth == 0:
+            self.llm_finish_task = False
             self.sentence_id = str(uuid.uuid4().hex)
             self.dialogue.put(Message(role="user", content=query))
+            # 仅在首轮注入，按智能体开关控制，不影响其他智能体
+            self._inject_forced_kb_context(query)
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
                     sentence_id=self.sentence_id,
@@ -833,6 +1095,7 @@ class ConnectionHandler:
             self.intent_type == "function_call"
             and hasattr(self, "func_handler")
             and not force_final_answer
+            and not self._should_force_kb_search()
         ):
             functions = self.func_handler.get_functions()
         response_message = []
@@ -840,8 +1103,7 @@ class ConnectionHandler:
         try:
             # 使用带记忆的对话
             memory_str = None
-            # 仅当query非空（代表用户询问）时查询记忆
-            if self.memory is not None and query:
+            if self.memory is not None:
                 future = asyncio.run_coroutine_threadsafe(
                     self.memory.query_memory(query), self.loop
                 )
@@ -873,61 +1135,114 @@ class ConnectionHandler:
         tool_calls_list = []  # 格式: [{"id": "", "name": "", "arguments": ""}]
         content_arguments = ""
         self.client_abort = False
-        try:
-            for response in llm_responses:
-                if self.client_abort:
-                    break
-                if self.intent_type == "function_call" and functions is not None:
-                    content, tools_call = response
-                    if "content" in response:
-                        content = response["content"]
-                        tools_call = None
-                    if content is not None and len(content) > 0:
-                        content_arguments += content
-
-                    if not tool_call_flag and content_arguments.startswith("<tool_call>"):
-                        # print("content_arguments", content_arguments)
-                        tool_call_flag = True
-
-                    if tools_call is not None and len(tools_call) > 0:
-                        tool_call_flag = True
-                        self._merge_tool_calls(tool_calls_list, tools_call)
-                else:
-                    content = response
-
-                # 为避免下位机重复触发动作，不再发送独立情绪消息，
-                # 统一由 send_action_state 在每轮末尾发送一次动作状态。
-
+        emotion_flag = True
+        motion_probe_text = ""
+        motion_probe_chunks = 0
+        for response in llm_responses:
+            llm_chunk_count += 1
+            if not first_chunk_logged:
+                first_chunk_logged = True
+                self.logger.bind(tag=TAG).info(
+                    f"LLM首包耗时: {time.time() - llm_start_ts:.2f}s"
+                )
+            if self.client_abort:
+                break
+            if self.intent_type == "function_call" and functions is not None:
+                content, tools_call = response
+                if "content" in response:
+                    content = response["content"]
+                    tools_call = None
                 if content is not None and len(content) > 0:
-                    if not tool_call_flag:
-                        response_message.append(content)
-                        self.tts.tts_text_queue.put(
-                            TTSMessageDTO(
-                                sentence_id=self.sentence_id,
-                                sentence_type=SentenceType.MIDDLE,
-                                content_type=ContentType.TEXT,
-                                content_detail=content,
-                            )
-                        )
-        except Exception as e:
-            self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
-            self.tts.tts_text_queue.put(
-                TTSMessageDTO(
-                    sentence_id=self.sentence_id,
-                    sentence_type=SentenceType.MIDDLE,
-                    content_type=ContentType.TEXT,
-                    content_detail=get_system_error_response(self.config),
-                )
-            )
-            if depth == 0:
-                self.tts.tts_text_queue.put(
-                    TTSMessageDTO(
-                        sentence_id=self.sentence_id,
-                        sentence_type=SentenceType.LAST,
-                        content_type=ContentType.ACTION,
+                    content_arguments += content
+
+                if not tool_call_flag and content_arguments.startswith("<tool_call>"):
+                    # print("content_arguments", content_arguments)
+                    tool_call_flag = True
+
+                if tools_call is not None and len(tools_call) > 0:
+                    tool_call_flag = True
+                    self._merge_tool_calls(tool_calls_list, tools_call)
+            else:
+                content = response
+
+            # 在llm回复中获取情绪表情，一轮对话只在开头获取一次
+            if emotion_flag and content is not None and content.strip():
+                motion_probe_text += content
+                motion_probe_chunks += 1
+
+                if textUtils.should_finalize_motion_probe(
+                    motion_probe_text, motion_probe_chunks
+                ):
+                    motion = textUtils.infer_dialogue_action(
+                        motion_probe_text, self.dialogue_motion_runtime
                     )
+                    if self._is_dialogue_motion_enabled() and motion.get(
+                        "should_emit", True
+                    ):
+                        if self._should_emit_action_label():
+                            asyncio.run_coroutine_threadsafe(
+                                textUtils.send_emotion(
+                                    self,
+                                    motion["emoji"],
+                                    motion["emotion"],
+                                    motion.get("state_cn"),
+                                ),
+                                self.loop,
+                            )
+                        asyncio.run_coroutine_threadsafe(
+                            self.trigger_companion_action(motion["emotion"]),
+                            self.loop,
+                        )
+                    self.logger.bind(tag=TAG).info(
+                        f"动作判定: state={motion.get('action_state')} emotion={motion.get('emotion')} "
+                        f"confidence={motion.get('confidence')} reason={motion.get('reason')}"
+                    )
+                    emotion_flag = False
+
+            if content is not None and len(content) > 0:
+                llm_non_empty_chunk_count += 1
+                llm_text_char_count += len(content)
+                if not first_non_empty_preview_logged:
+                    preview = content.replace("\n", "\\n")
+                    if len(preview) > 80:
+                        preview = preview[:80] + "..."
+                    self.logger.bind(tag=TAG).info(f"LLM首个文本分片: {preview}")
+                    first_non_empty_preview_logged = True
+                if not tool_call_flag:
+                    response_message.append(content)
+                    self.tts.tts_text_queue.put(
+                        TTSMessageDTO(
+                            sentence_id=self.sentence_id,
+                            sentence_type=SentenceType.MIDDLE,
+                            content_type=ContentType.TEXT,
+                            content_detail=content,
+                        )
+                    )
+
+        # 如果整轮回复都较短，循环里尚未触发判定，则在末尾补一次
+        if emotion_flag and motion_probe_text.strip():
+            motion = textUtils.infer_dialogue_action(
+                motion_probe_text, self.dialogue_motion_runtime
+            )
+            if self._is_dialogue_motion_enabled() and motion.get("should_emit", True):
+                if self._should_emit_action_label():
+                    asyncio.run_coroutine_threadsafe(
+                        textUtils.send_emotion(
+                            self,
+                            motion["emoji"],
+                            motion["emotion"],
+                            motion.get("state_cn"),
+                        ),
+                        self.loop,
+                    )
+                asyncio.run_coroutine_threadsafe(
+                    self.trigger_companion_action(motion["emotion"]),
+                    self.loop,
                 )
-            return
+            self.logger.bind(tag=TAG).info(
+                f"动作判定(补偿): state={motion.get('action_state')} emotion={motion.get('emotion')} "
+                f"confidence={motion.get('confidence')} reason={motion.get('reason')}"
+            )
         # 处理function call
         if tool_call_flag:
             bHasError = False
@@ -964,6 +1279,11 @@ class ConnectionHandler:
                     text_buff = "".join(response_message)
                     self.tts_MessageText = text_buff
                     self.dialogue.put(Message(role="assistant", content=text_buff))
+                    if self._should_emit_llm_text():
+                        asyncio.run_coroutine_threadsafe(
+                            textUtils.send_llm_text(self, text_buff),
+                            self.loop,
+                        )
                 response_message.clear()
 
                 self.logger.bind(tag=TAG).debug(
@@ -1000,9 +1320,9 @@ class ConnectionHandler:
             text_buff = "".join(response_message)
             self.tts_MessageText = text_buff
             self.dialogue.put(Message(role="assistant", content=text_buff))
-            if depth == 0:
+            if self._should_emit_llm_text():
                 asyncio.run_coroutine_threadsafe(
-                    textUtils.send_action_state(self, query, text_buff),
+                    textUtils.send_llm_text(self, text_buff),
                     self.loop,
                 )
         if depth == 0:
@@ -1013,11 +1333,15 @@ class ConnectionHandler:
                     content_type=ContentType.ACTION,
                 )
             )
+            self.llm_finish_task = True
             # 使用lambda延迟计算，只有在DEBUG级别时才执行get_llm_dialogue()
             self.logger.bind(tag=TAG).debug(
                 lambda: json.dumps(
                     self.dialogue.get_llm_dialogue(), indent=4, ensure_ascii=False
                 )
+            )
+            self.logger.bind(tag=TAG).info(
+                f"LLM分片统计: 总分片={llm_chunk_count}, 文本分片={llm_non_empty_chunk_count}, 文本字符={llm_text_char_count}, 工具调用={tool_call_flag}"
             )
 
         return True
@@ -1034,9 +1358,9 @@ class ConnectionHandler:
                 text = result.response if result.response else result.result
                 self.tts.tts_one_sentence(self, ContentType.TEXT, content_detail=text)
                 self.dialogue.put(Message(role="assistant", content=text))
-                if depth == 0 and text:
+                if text and self._should_emit_llm_text():
                     asyncio.run_coroutine_threadsafe(
-                        textUtils.send_action_state(self, None, text),
+                        textUtils.send_llm_text(self, text),
                         self.loop,
                     )
             elif result.action == Action.REQLLM:
@@ -1081,6 +1405,11 @@ class ConnectionHandler:
 
             self.chat(None, depth=depth + 1)
 
+        if not first_chunk_logged:
+            self.logger.bind(tag=TAG).warning(
+                f"LLM未返回任何分片，耗时: {time.time() - llm_start_ts:.2f}s"
+            )
+
     def _report_worker(self):
         """聊天记录上报工作线程"""
         while not self.stop_event.is_set():
@@ -1122,14 +1451,6 @@ class ConnectionHandler:
     async def close(self, ws=None):
         """资源清理方法"""
         try:
-            # 清理 VAD 连接资源
-            if (
-                hasattr(self, "vad")
-                and self.vad
-                and hasattr(self.vad, "release_conn_resources")
-            ):
-                self.vad.release_conn_resources(self)
-
             # 清理音频缓冲区
             if hasattr(self, "audio_buffer"):
                 self.audio_buffer.clear()
@@ -1197,8 +1518,6 @@ class ConnectionHandler:
 
             if self.tts:
                 await self.tts.close()
-            if self.asr:
-                await self.asr.close()
 
             # 最后关闭线程池（避免阻塞）
             if self.executor:
@@ -1247,21 +1566,27 @@ class ConnectionHandler:
                 f"清理结束: TTS队列大小={self.tts.tts_text_queue.qsize()}, 音频队列大小={self.tts.tts_audio_queue.qsize()}"
             )
 
-    def reset_audio_states(self):
-        """
-        重置所有音频相关状态(VAD + ASR)
-        """
-        # Reset VAD states
-        self.client_audio_buffer.clear()
+    def reset_vad_states(self):
+        self.client_audio_buffer = bytearray()
         self.client_have_voice = False
         self.client_voice_stop = False
-        self.client_voice_window.clear()
-        self.last_is_voice = False
+        self.logger.bind(tag=TAG).debug("VAD states reset.")
 
-        # Clear ASR buffers
+    def reset_audio_states(self):
+        """
+        兼容新版 listen 处理器：在设备进入新一轮录音前重置音频相关状态。
+        """
+        self.reset_vad_states()
+
+        # 清理ASR缓冲区，避免上一轮残留音频影响当前识别
         self.asr_audio.clear()
+        while True:
+            try:
+                self.asr_audio_queue.get_nowait()
+            except queue.Empty:
+                break
 
-        self.logger.bind(tag=TAG).debug("All audio states reset.")
+        self.logger.bind(tag=TAG).debug("Audio states reset.")
 
     def chat_and_close(self, text):
         """Chat with the user and then close the connection"""

@@ -39,6 +39,13 @@
                                                 $t('paramManagement.view') }}
                                         </el-button>
                                     </div>
+                                    <div v-else-if="isBooleanParam(scope.row)" class="bool-cell">
+                                        <el-switch :value="toBoolean(scope.row.paramValue)"
+                                            :disabled="!!scope.row.booleanUpdating"
+                                            @change="(val) => handleBooleanToggle(scope.row, val)">
+                                        </el-switch>
+                                        <span class="bool-text">{{ toBoolean(scope.row.paramValue) ? 'true' : 'false' }}</span>
+                                    </div>
                                     <span v-else>{{ scope.row.paramValue }}</span>
                                 </template>
                             </el-table-column>
@@ -177,7 +184,8 @@ export default {
                             ...item,
                             valueType: item.valueType || "string",
                             selected: false,
-                            showValue: false
+                            showValue: false,
+                            booleanUpdating: false
                         }));
                         this.total = data.data.total;
                     } else {
@@ -357,6 +365,43 @@ export default {
         },
         toggleSensitiveValue(row) {
             row.showValue = !row.showValue;
+        },
+        isBooleanParam(row) {
+            return (row.valueType || "").toLowerCase() === "boolean";
+        },
+        toBoolean(value) {
+            if (typeof value === "boolean") {
+                return value;
+            }
+            return String(value).toLowerCase() === "true";
+        },
+        handleBooleanToggle(row, value) {
+            const previous = row.paramValue;
+            row.paramValue = value ? "true" : "false";
+            row.booleanUpdating = true;
+
+            const payload = {
+                id: row.id,
+                paramCode: row.paramCode,
+                paramValue: row.paramValue,
+                valueType: row.valueType || "boolean",
+                remark: row.remark || ""
+            };
+
+            Api.admin.updateParam(payload, () => {
+                row.booleanUpdating = false;
+                this.$message.success({
+                    message: this.$t('paramManagement.updateSuccess'),
+                    showClose: true
+                });
+            }, ({ data }) => {
+                row.paramValue = previous;
+                row.booleanUpdating = false;
+                this.$message.error({
+                    message: data?.msg || this.$t('paramManagement.updateFailed'),
+                    showClose: true
+                });
+            });
         },
         headerCellClassName() {
             return 'header-cell';
@@ -659,6 +704,17 @@ export default {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+.bool-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.bool-text {
+    color: #666;
+    font-size: 12px;
 }
 
 .page-size-select {

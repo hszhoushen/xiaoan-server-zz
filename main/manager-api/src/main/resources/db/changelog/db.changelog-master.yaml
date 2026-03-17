@@ -424,13 +424,6 @@ databaseChangeLog:
             encoding: utf8
             path: classpath:db/changelog/202511131023.sql
   - changeSet:
-      id: 202511221450
-      author: RanChen
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202511221450.sql
-  - changeSet:         
       id: 202512031517
       author: rainv123
       changes:
@@ -453,100 +446,9 @@ databaseChangeLog:
             encoding: utf8
             path: classpath:db/changelog/202512131453.sql
   - changeSet:
-      id: 202512161529
-      author: RanChen
+      id: 202603091200
+      author: codex
       changes:
         - sqlFile:
             encoding: utf8
-            path: classpath:db/changelog/202512161529.sql
-  - changeSet:
-      id: 202512192245
-      author: hrz
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202512192245.sql
-  - changeSet:
-      id: 202512221117
-      author: RanChen
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202512221117.sql
-  - changeSet:
-      id: 202512301430
-      author: RanChen
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202512301430.sql
-  - changeSet:
-      id: 202601051433
-      author: RanChen
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202601051433.sql
-  - changeSet:
-      id: 202601141645
-      author: RanChen
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202601141645.sql
-  - changeSet:
-      id: 202601231530
-      author: RanChen
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202601231530.sql
-  - changeSet:
-      id: 202601261730
-      author: RanChen
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202601261730.sql
-  - changeSet:
-      id: 202602021555
-      author: shengzhou1216
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202602021555.sql
-  - changeSet:
-      id: 202602051017
-      author: RanChen
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202602051017.sql
-  - changeSet:
-      id: 202602051125
-      author: DaGou12138
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202602051125.sql
-  - changeSet:
-      id: 202602061650
-      author: DaGou12138
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202602061650.sql
-  - changeSet:
-      id: 202602271137
-      author: RanChen
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202602271137.sql
-  - changeSet:
-      id: 202602281000
-      author: rainv123
-      changes:
-        - sqlFile:
-            encoding: utf8
-            path: classpath:db/changelog/202602281000.sql
+            path: classpath:db/changelog/202603091200.sql

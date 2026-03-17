@@ -1,0 +1,5 @@
+# 每行一个需要抓取的网页URL
+# 例子：
+# https://admissions.example.edu.cn/undergraduate/guide
+# https://admissions.example.edu.cn/major-list
+# https://admissions.example.edu.cn/scholarship
