@@ -452,3 +452,10 @@ databaseChangeLog:
         - sqlFile:
             encoding: utf8
             path: classpath:db/changelog/202603091200.sql
+  - changeSet:
+      id: 202603171130
+      author: codex
+      changes:
+        - sqlFile:
+            encoding: utf8
+            path: classpath:db/changelog/202603171130.sql

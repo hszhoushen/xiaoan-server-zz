@@ -1201,9 +1201,9 @@ export default {
   'knowledgeBaseDialog.nameRequired': 'Please enter knowledge base name',
   'knowledgeBaseDialog.nameLength': 'Knowledge base name length should be between 1 and 50 characters',
   'knowledgeBaseDialog.namePattern': 'Knowledge base name can only contain Chinese, English, numbers, spaces, underscores and hyphens',
-  'knowledgeBaseDialog.descriptionLength': 'Knowledge base description cannot exceed 200 characters',
+  'knowledgeBaseDialog.descriptionLength': 'Knowledge base description cannot exceed 800 characters',
   'knowledgeBaseDialog.nameLengthLimit': 'Knowledge base name cannot exceed 50 characters',
-  'knowledgeBaseDialog.descriptionLengthLimit': 'Knowledge base description cannot exceed 200 characters',
+  'knowledgeBaseDialog.descriptionLengthLimit': 'Knowledge base description cannot exceed 800 characters',
 
   // Knowledge Base Management page new view button text
   'knowledgeBaseManagement.view': 'Manage Files',

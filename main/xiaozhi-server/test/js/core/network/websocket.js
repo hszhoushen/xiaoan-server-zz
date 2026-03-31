@@ -19,6 +19,9 @@ export class WebSocketHandler {
         this.isRemoteSpeaking = false;
         this.lastAssistantMessageKey = '';
         this.lastAssistantMessageTs = 0;
+        this.isDemoStoryMode = false;
+        this.demoActionSeenSet = new Set();
+        this.demoActionSeenQueue = [];
     }
 
     addAssistantMessage(text) {
@@ -115,16 +118,112 @@ export class WebSocketHandler {
             if (textWithoutEmoji) {
                 this.addAssistantMessage(message.text);
             }
+        } else if (message.type === 'mode') {
+            this._handleModeMessage(message);
         } else if (message.type === 'action') {
             const action = message.action || 'unknown';
             const state = message.state || 'unknown';
             const emotion = message.emotion || '';
-            log(`动作联动: action=${action}, state=${state}, emotion=${emotion}`, 'info');
+
+            if (this.isDemoStoryMode && message.source === 'demo_story') {
+                if (!this._registerDemoActionDedup(message)) {
+                    log(`??????(demo_story): stage=${message.stage || ''}, seq=${message.seq || ''}`, 'debug');
+                    return;
+                }
+                this._handleDemoStoryAction(message);
+                log(`????(demo_story): stage=${message.stage || ''}, action_state=${message.action_state || ''}, state=${state}, seq=${message.seq || ''}`, 'info');
+            } else {
+                this._handleGenericEmotionAction(emotion);
+                log(`????: action=${action}, state=${state}, emotion=${emotion}`, 'info');
+            }
         } else if (message.type === 'mcp') {
             this.handleMCPMessage(message);
         } else {
             log(`未知消息类型: ${message.type}`, 'info');
             addMessage(JSON.stringify(message, null, 2));
+        }
+    }
+
+    _getLive2DManager() {
+        if (window && window.chatApp && window.chatApp.live2dManager) {
+            return window.chatApp.live2dManager;
+        }
+        return null;
+    }
+
+    _handleGenericEmotionAction(emotion) {
+        if (!emotion) return;
+        const manager = this._getLive2DManager();
+        if (manager && typeof manager.triggerEmotionAction === 'function') {
+            manager.triggerEmotionAction(emotion);
+        }
+    }
+
+    _resolveDemoStoryMotion(message) {
+        const head = this._normalizeDemoHeadLabel((message.head || '').trim());
+        const leftHand = this._normalizeDemoHandLabel((message.left_hand || '').trim());
+        const rightHand = this._normalizeDemoHandLabel((message.right_hand || '').trim());
+
+        if (leftHand === 'light_wave' || rightHand === 'light_wave') return 'Flick@Body';
+        if (head === 'raise_head') return 'FlickUp';
+        if (head === 'lower_head') return 'FlickDown';
+        if (head === 'light_nod') return 'Tap';
+        if (leftHand === 'open_out' || rightHand === 'open_out' || leftHand === 'slight_lift' || rightHand === 'slight_lift') {
+            return 'Tap@Body';
+        }
+        if (head === 'turn_left' || head === 'turn_right' || head === 'center') return 'Flick';
+        return 'Flick';
+    }
+
+    _formatDemoStoryActionText(message) {
+        const stageMap = {
+            opening_greeting: '????',
+            story_start: '????',
+            story_focus: '????',
+            story_ending: '????',
+            goodbye: '??',
+        };
+        const headMap = {
+            raise_head: '??',
+            lower_head: '??',
+            turn_left: '??',
+            turn_right: '??',
+            center: '??',
+            light_nod: '???',
+        };
+        const handMap = {
+            slight_lift: '??',
+            open_out: '??',
+            light_wave: '??',
+            lower: '??',
+        };
+
+        const stageNorm = this._normalizeDemoStageLabel(message.stage || '');
+        const stage = stageMap[stageNorm] || message.stage || '????';
+
+        const headNorm = this._normalizeDemoHeadLabel(message.head || '');
+        const leftNorm = this._normalizeDemoHandLabel(message.left_hand || '');
+        const rightNorm = this._normalizeDemoHandLabel(message.right_hand || '');
+
+        const parts = [];
+        if (headNorm) parts.push(`?${headMap[headNorm] || message.head}`);
+        if (leftNorm) parts.push(`??${handMap[leftNorm] || message.left_hand}`);
+        if (rightNorm) parts.push(`??${handMap[rightNorm] || message.right_hand}`);
+        if (parts.length === 0) return `????${stage}`;
+        return `????${stage}?${parts.join('?')}`;
+    }
+
+    _handleDemoStoryAction(message) {
+        const manager = this._getLive2DManager();
+        const motionName = this._resolveDemoStoryMotion(message || {});
+
+        if (manager && typeof manager.motion === 'function') {
+            manager.motion(motionName);
+        }
+
+        const actionText = this._formatDemoStoryActionText(message || {});
+        if (actionText) {
+            this.addAssistantMessage(actionText);
         }
     }
 

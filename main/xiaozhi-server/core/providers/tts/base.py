@@ -1,19 +1,19 @@
 import os
+import json
 import re
+import time
 import uuid
 import queue
 import asyncio
 import threading
 import traceback
-
 from core.utils import p3
 from datetime import datetime
 from core.utils import textUtils
 from typing import Callable, Any
 from abc import ABC, abstractmethod
 from config.logger import setup_logging
-from core.utils import opus_encoder_utils
-from core.utils.tts import MarkdownCleaner, convert_percentage_to_range
+from core.utils.tts import MarkdownCleaner
 from core.utils.output_counter import add_device_output
 from core.handle.reportHandle import enqueue_tts_report
 from core.handle.sendAudioHandle import sendAudioMessage
@@ -76,6 +76,17 @@ class TTSProviderBase(ABC):
             f"tts-{datetime.now().date()}@{uuid.uuid4().hex}{extension}",
         )
 
+    def enqueue_tts_message(self, message: TTSMessageDTO):
+        if (
+            self.conn
+            and message.content_type in (ContentType.TEXT, ContentType.FILE)
+            and hasattr(self.conn, "mark_tts_start")
+        ):
+            preview = message.content_detail or message.content_file
+            if preview:
+                self.conn.mark_tts_start(preview)
+        self.tts_text_queue.put(message)
+
     def handle_opus(self, opus_data: bytes):
         logger.bind(tag=TAG).debug(f"推送数据到队列里面帧数～～ {len(opus_data)}")
         self.tts_audio_queue.put((SentenceType.MIDDLE, opus_data, None))
@@ -98,8 +109,6 @@ class TTSProviderBase(ABC):
                             file_type=self.audio_file_type,
                             is_opus=True,
                             callback=opus_handler,
-                            sample_rate=self.conn.sample_rate,
-                            opus_encoder=self.opus_encoder,
                         )
                         break
                     else:
@@ -141,7 +150,7 @@ class TTSProviderBase(ABC):
                     logger.bind(tag=TAG).error(
                         f"语音生成失败: {text}，请检查网络或服务是否正常"
                     )
-                self.tts_audio_queue.put((SentenceType.FIRST, None, text))
+                    self.tts_audio_queue.put((SentenceType.FIRST, None, text))
                 self._process_audio_file_stream(tmp_file, callback=opus_handler)
             except Exception as e:
                 logger.bind(tag=TAG).error(f"Failed to generate TTS file: {e}")
@@ -161,8 +170,7 @@ class TTSProviderBase(ABC):
                             audio_bytes,
                             file_type=self.audio_file_type,
                             is_opus=True,
-                            callback=lambda data: audio_datas.append(data),
-                            sample_rate=self.conn.sample_rate,
+                            callback=lambda data: audio_datas.append(data)
                         )
                         return audio_datas
                     else:
@@ -218,13 +226,13 @@ class TTSProviderBase(ABC):
         self, audio_file_path, callback: Callable[[Any], Any] = None
     ):
         """音频文件转换为PCM编码"""
-        return audio_to_data_stream(audio_file_path, is_opus=False, callback=callback, sample_rate=self.conn.sample_rate, opus_encoder=None)
+        return audio_to_data_stream(audio_file_path, is_opus=False, callback=callback)
 
     def audio_to_opus_data_stream(
         self, audio_file_path, callback: Callable[[Any], Any] = None
     ):
         """音频文件转换为Opus编码"""
-        return audio_to_data_stream(audio_file_path, is_opus=True, callback=callback, sample_rate=self.conn.sample_rate, opus_encoder=self.opus_encoder)
+        return audio_to_data_stream(audio_file_path, is_opus=True, callback=callback)
 
     def tts_one_sentence(
         self,
@@ -244,7 +252,7 @@ class TTSProviderBase(ABC):
         # 对于单句的文本，进行分段处理
         segments = re.split(r"([。！？!?；;\n])", content_detail)
         for seg in segments:
-            self.tts_text_queue.put(
+            self.enqueue_tts_message(
                 TTSMessageDTO(
                     sentence_id=sentence_id,
                     sentence_type=SentenceType.MIDDLE,
@@ -256,13 +264,6 @@ class TTSProviderBase(ABC):
 
     async def open_audio_channels(self, conn):
         self.conn = conn
-
-        # 根据conn的sample_rate创建编码器，如果子类已经创建则不覆盖（IndexTTS接口返回为24kHZ-待重采样处理）
-        if not hasattr(self, 'opus_encoder') or self.opus_encoder is None:
-            self.opus_encoder = opus_encoder_utils.OpusEncoderUtils(
-                sample_rate=conn.sample_rate, channels=1, frame_size_ms=60
-            )
-
         # tts 消化线程
         self.tts_priority_thread = threading.Thread(
             target=self.tts_text_priority_thread, daemon=True
@@ -285,6 +286,7 @@ class TTSProviderBase(ABC):
                     self.conn.client_abort = False
                 if self.conn.client_abort:
                     logger.bind(tag=TAG).info("收到打断信息，终止TTS文本处理线程")
+                    self._clear_demo_story_action_queue()
                     continue
                 if message.sentence_type == SentenceType.FIRST:
                     # 初始化参数
@@ -293,11 +295,14 @@ class TTSProviderBase(ABC):
                     self.tts_text_buff = []
                     self.is_first_sentence = True
                     self.tts_audio_first_sentence = True
+                    self._clear_demo_story_action_queue()
                 elif ContentType.TEXT == message.content_type:
                     self.tts_text_buff.append(message.content_detail)
                     segment_text = self._get_segment_text()
                     if segment_text:
                         self.to_tts_stream(segment_text, opus_handler=self.handle_opus)
+                elif ContentType.ACTION == message.content_type:
+                    self._handle_action_marker(message)
                 elif ContentType.FILE == message.content_type:
                     self._process_remaining_text_stream(opus_handler=self.handle_opus)
                     tts_file = message.content_file
@@ -340,13 +345,39 @@ class TTSProviderBase(ABC):
                     enqueue_text, enqueue_audio = None, []
                     continue
 
+                if sentence_type is SentenceType.FIRST:
+                    action_emitted = self._emit_pending_demo_story_stage_action()
+                    if action_emitted:
+                        lead_ms = 0
+                        try:
+                            if hasattr(self.conn, "_get_demo_story_action_lead_ms"):
+                                lead_ms = int(self.conn._get_demo_story_action_lead_ms() or 0)
+                        except Exception:
+                            lead_ms = 0
+                        if lead_ms > 0:
+                            time.sleep(float(lead_ms) / 1000.0)
+                elif sentence_type is SentenceType.LAST:
+                    self._emit_all_pending_demo_story_stage_actions()
+
                 # 收到下一个文本开始或会话结束时进行上报
                 if sentence_type is not SentenceType.MIDDLE:
                     # 上报TTS数据
                     if enqueue_text is not None and enqueue_audio is not None:
-                        enqueue_tts_report(self.conn, enqueue_text, enqueue_audio)
+                        if not getattr(self.conn, "_demo_story_history_report_mode", False):
+                            enqueue_tts_report(self.conn, enqueue_text, enqueue_audio)
                     enqueue_audio = []
                     enqueue_text = text
+
+                    if sentence_type is SentenceType.LAST and getattr(
+                        self.conn, "_demo_story_history_report_mode", False
+                    ):
+                        history_text = getattr(self.conn, "_demo_story_history_full_text", None)
+                        if history_text:
+                            enqueue_tts_report(self.conn, history_text, [])
+                        self.conn._demo_story_history_report_mode = False
+                        self.conn._demo_story_history_full_text = None
+                        enqueue_audio = []
+                        enqueue_text = None
 
                 # 收集上报音频数据
                 if isinstance(audio_datas, bytes) and enqueue_audio is not None:
@@ -365,6 +396,103 @@ class TTSProviderBase(ABC):
 
             except Exception as e:
                 logger.bind(tag=TAG).error(f"audio_play_priority_thread: {text} {e}")
+
+    def _ensure_demo_story_action_queue(self):
+        if not self.conn:
+            return None
+        q = getattr(self.conn, '_demo_story_stage_action_queue', None)
+        if q is None:
+            q = queue.Queue()
+            setattr(self.conn, '_demo_story_stage_action_queue', q)
+        return q
+
+    def _clear_demo_story_action_queue(self):
+        q = self._ensure_demo_story_action_queue()
+        if not q:
+            return
+        try:
+            while True:
+                q.get_nowait()
+        except queue.Empty:
+            pass
+
+    def _enqueue_demo_story_stage_action(self, stage_payload):
+        if not isinstance(stage_payload, dict):
+            return
+        q = self._ensure_demo_story_action_queue()
+        if not q:
+            return
+        q.put(stage_payload)
+        try:
+            logger.bind(tag=TAG).info(f"demo_story ACTION入队: stage={stage_payload.get('stage')}")
+        except Exception:
+            pass
+
+    def _pop_demo_story_stage_action(self):
+        q = self._ensure_demo_story_action_queue()
+        if not q:
+            return None
+        try:
+            return q.get_nowait()
+        except queue.Empty:
+            return None
+
+    def _emit_pending_demo_story_stage_action(self):
+        if not self.conn:
+            return False
+        stage_payload = self._pop_demo_story_stage_action()
+        if not stage_payload:
+            return False
+        try:
+            logger.bind(tag=TAG).info(f"demo_story ACTION出队: stage={stage_payload.get('stage')}")
+        except Exception:
+            pass
+        try:
+            if hasattr(self.conn, '_emit_demo_story_stage_action_event'):
+                self.conn._emit_demo_story_stage_action_event(stage_payload, delay_ms=0)
+                return True
+        except Exception as e:
+            logger.bind(tag=TAG).debug(f"下发阶段动作失败: {e}")
+        return False
+
+    def _emit_all_pending_demo_story_stage_actions(self, limit=8):
+        if not self.conn:
+            return
+        for _ in range(max(1, int(limit or 8))):
+            stage_payload = self._pop_demo_story_stage_action()
+            if not stage_payload:
+                break
+            try:
+                if hasattr(self.conn, '_emit_demo_story_stage_action_event'):
+                    self.conn._emit_demo_story_stage_action_event(stage_payload, delay_ms=0)
+            except Exception as e:
+                logger.bind(tag=TAG).debug(f"补发阶段动作失败: {e}")
+                break
+
+    def _handle_action_marker(self, message):
+        """处理动作标记消息（不生成语音，等待对应语句开始播放时再触发）"""
+        if not self.conn:
+            return
+        detail = getattr(message, 'content_detail', None)
+        if not detail:
+            return
+        try:
+            payload = detail
+            if isinstance(detail, str):
+                payload = json.loads(detail)
+
+            if not isinstance(payload, dict):
+                return
+            if payload.get('source') != 'demo_story_stage':
+                return
+
+            stage_payload = payload.get('stage_payload')
+            if not isinstance(stage_payload, dict):
+                return
+
+            self._enqueue_demo_story_stage_action(stage_payload)
+        except Exception as e:
+            logger.bind(tag=TAG).debug(f"处理ACTION标记失败: {e}")
 
     async def start_session(self, session_id):
         pass
@@ -463,10 +591,3 @@ class TTSProviderBase(ABC):
                 self.processed_chars += len(full_text)
                 return True
         return False
-
-    def _apply_percentage_params(self, config):
-        """根据子类定义的 TTS_PARAM_CONFIG 批量应用百分比参数"""
-        for config_key, attr_name, min_val, max_val, base_val, transform in self.TTS_PARAM_CONFIG:
-            if config_key in config:
-                val = convert_percentage_to_range(config[config_key], min_val, max_val, base_val)
-                setattr(self, attr_name, transform(val) if transform else val)

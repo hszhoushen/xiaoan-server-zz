@@ -89,6 +89,18 @@ DENIAL_KEYWORDS = (
     "别",
     "不要",
 )
+COMFORT_KEYWORDS = (
+    "别怕",
+    "别害怕",
+    "别紧张",
+    "别担心",
+    "别慌",
+    "不用怕",
+    "不用担心",
+    "放心",
+    "没事的",
+    "没事啦",
+)
 USER_NEGATIVE_EMOTION_KEYWORDS = (
     "失望",
     "难受",
@@ -110,6 +122,8 @@ NON_IDLE_COOLDOWN_SECONDS = {
     "wave": 22.0,
     "happy": 18.0,
 }
+# 动作判定最小文本长度（避免过短分片导致误判）
+MOTION_PROBE_MIN_LEN = 8
 
 
 def init_dialogue_motion_runtime():
@@ -128,11 +142,18 @@ def should_finalize_motion_probe(text, chunk_count):
     """控制何时用当前文本做动作判定，避免首个分片过短导致误判"""
     if not text or not text.strip():
         return False
-    if any(p in text for p in ("。", "！", "？", ".", "!", "?", "\n")):
+    stripped = text.strip()
+    # 去除标点与emoji后再判断长度，避免"🙂太"这类过短分片触发误判
+    compact = "".join(ch for ch in stripped if not is_punctuation_or_emoji(ch))
+    if not compact:
+        return False
+    if any(p in stripped for p in ("。", "！", "？", ".", "!", "?", "\n")):
+        return len(compact) >= MOTION_PROBE_MIN_LEN
+    if len(compact) >= 28:
         return True
-    if len(text.strip()) >= 28:
-        return True
-    return chunk_count >= 3
+    if chunk_count >= 3:
+        return len(compact) >= MOTION_PROBE_MIN_LEN
+    return False
 
 
 def _count_matches(text_lower, keywords):
@@ -169,6 +190,10 @@ def infer_dialogue_action(text, runtime_state=None):
     happy_score = _count_matches(text_lower, HAPPY_KEYWORDS)
     fear_score = _count_matches(text_lower, FEAR_KEYWORDS)
     denial_score = _count_matches(text_lower, DENIAL_KEYWORDS)
+    comfort_score = _count_matches(text_lower, COMFORT_KEYWORDS)
+    if comfort_score > 0 and "别" in text_lower:
+        # “别怕/别担心”这类安抚语不应触发摇头
+        denial_score = max(0.0, denial_score - 1.0)
     user_negative_score = _count_matches(text_lower, USER_NEGATIVE_EMOTION_KEYWORDS)
 
     # 情绪惯性（正负轻量衰减），使状态具备“持续性”
@@ -196,6 +221,10 @@ def infer_dialogue_action(text, runtime_state=None):
         action_state = "fear"
         confidence = 0.9
         reason = "fear_keywords"
+    elif comfort_score >= 1.0:
+        action_state = "fear"
+        confidence = 0.78
+        reason = "comfort_keywords"
     elif denial_score >= max(1.0, happy_score + 0.4):
         action_state = "shake_head"
         confidence = 0.84
@@ -247,7 +276,7 @@ def infer_dialogue_action(text, runtime_state=None):
                 reason = "explicit_emoji_greeting"
         elif explicit_emotion in ("sad", "angry", "confused", "crying", "sleepy"):
             # 负向emoji仅在文本有否定/恐惧语义时才触发动作
-            if fear_score >= 1.0:
+            if fear_score >= 1.0 or comfort_score >= 1.0:
                 action_state = "fear"
                 confidence = max(confidence, 0.84)
                 reason = "explicit_emoji_negative_fear"
@@ -367,31 +396,83 @@ def emotion_to_action_cn(emotion):
     return mapping.get(emotion, "")
 
 
-async def send_emotion(conn, emoji, emotion, state_cn=None):
-    """发送动作/情绪消息给客户端（前端默认展示动作用语）"""
+async def send_emotion(
+    conn, emoji, emotion, state_cn=None, action_state=None, force_send=False
+):
     display_text = state_cn or emotion_to_action_cn(emotion) or emoji
     now = __import__("time").time()
-    last_action_msg = getattr(conn, "_last_action_msg", None)
-    last_action_ts = float(getattr(conn, "_last_action_ts", 0.0))
-    # 防止极短时间内重复发送同一动作文案，导致前端出现双条动作
-    if last_action_msg == display_text and (now - last_action_ts) < 1.8:
-        return
+    cooldown_seconds = 1.8
     try:
-        await conn.websocket.send(
-            json.dumps(
-                {
-                    "type": "llm",
-                    "text": display_text,
-                    "emotion": emotion,
-                    "session_id": conn.session_id,
-                },
-                ensure_ascii=False,
+        motion_cfg = getattr(conn, "config", {}).get("dialogue_motion", {})
+        if isinstance(motion_cfg, dict) and "action_label_cooldown_seconds" in motion_cfg:
+            cooldown_seconds = float(motion_cfg.get("action_label_cooldown_seconds"))
+    except Exception:
+        pass
+    cooldown_seconds = max(1.8, cooldown_seconds)
+
+    last_map = getattr(conn, "_action_label_last_ts", None)
+    if not isinstance(last_map, dict):
+        last_map = {}
+    last_ts = float(last_map.get(display_text, 0.0))
+    if (now - last_ts) < cooldown_seconds and not force_send:
+        try:
+            conn.logger.bind(tag=TAG).info(
+                "action_label_cooldown: text=%s emotion=%s action_state=%s delta=%.2fs cooldown=%.2fs",
+                display_text,
+                emotion,
+                action_state,
+                now - last_ts,
+                cooldown_seconds,
             )
+        except Exception:
+            pass
+        return
+
+    try:
+        normalized_action_state = ""
+        if isinstance(action_state, str):
+            normalized_action_state = action_state.strip().lower()
+
+        should_send_action_state = bool(
+            normalized_action_state
+            and normalized_action_state
+            not in {"idle", "neutral", "none", "null", "standby", "rest", "home"}
         )
-        setattr(conn, "_last_action_msg", display_text)
-        setattr(conn, "_last_action_ts", now)
+
+        if should_send_action_state:
+            action_payload = {
+                "type": "llm",
+                "sub_type": "action_state",
+                "action_state": action_state,
+                "state_cn": state_cn or emotion_to_action_cn(action_state) or display_text,
+                "emotion": emotion,
+                "session_id": conn.session_id,
+            }
+            try:
+                conn.logger.bind(tag=TAG).info(f"action_payload: {action_payload}")
+            except Exception:
+                pass
+            await conn.websocket.send(json.dumps(action_payload, ensure_ascii=False))
+
+        payload = {
+            "type": "llm",
+            "text": display_text,
+            "emotion": emotion,
+            "session_id": conn.session_id,
+        }
+        if action_state:
+            payload["action_state"] = action_state
+
+        try:
+            conn.logger.bind(tag=TAG).info(f"payload: {payload}")
+        except Exception:
+            pass
+
+        await conn.websocket.send(json.dumps(payload, ensure_ascii=False))
+        last_map[display_text] = now
+        setattr(conn, "_action_label_last_ts", last_map)
     except Exception as e:
-        conn.logger.bind(tag=TAG).warning(f"发送情绪表情失败，错误:{e}")
+        conn.logger.bind(tag=TAG).warning(f"发送消息失败:{e}")
     return
 
 

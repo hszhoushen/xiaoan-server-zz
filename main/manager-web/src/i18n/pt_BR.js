@@ -1221,9 +1221,9 @@ export default {
   'knowledgeBaseDialog.nameRequired': 'Por favor, insira o nome da base de conhecimento',
   'knowledgeBaseDialog.nameLength': 'O nome da base de conhecimento deve ter entre 1 e 50 caracteres',
   'knowledgeBaseDialog.namePattern': 'O nome da base de conhecimento pode conter apenas caracteres chinêses, inglêses, números, espaços, sublinhados e hífens',
-  'knowledgeBaseDialog.descriptionLength': 'A descrição da base de conhecimento não pode exceder 200 caracteres',
+  'knowledgeBaseDialog.descriptionLength': 'A descrição da base de conhecimento não pode exceder 800 caracteres',
   'knowledgeBaseDialog.nameLengthLimit': 'O nome da base de conhecimento não pode exceder 50 caracteres',
-  'knowledgeBaseDialog.descriptionLengthLimit': 'A descrição da base de conhecimento não pode exceder 200 caracteres',
+  'knowledgeBaseDialog.descriptionLengthLimit': 'A descrição da base de conhecimento não pode exceder 800 caracteres',
 
   // Botão de visualização na página de gerenciamento da base de conhecimento
   'knowledgeBaseManagement.view': 'Gerenciar Arquivos',

@@ -42,6 +42,10 @@ def load_config():
         except RuntimeError:
             # 如果不在事件循环中（启动时），创建新的事件循环
             config = asyncio.run(get_config_from_api_async(custom_config))
+        # 允许本地覆盖部分配置（如对话动作开关），避免管理端未同步导致难以调试
+        for key in ("dialogue_motion", "companion_action", "demo_story_mode"):
+            if key in custom_config and isinstance(custom_config.get(key), Mapping):
+                config[key] = merge_configs(config.get(key, {}), custom_config.get(key))
     else:
         # 合并配置
         config = merge_configs(default_config, custom_config)

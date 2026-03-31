@@ -1201,9 +1201,9 @@ export default {
   'knowledgeBaseDialog.nameRequired': '請輸入知識庫名稱',
   'knowledgeBaseDialog.nameLength': '知識庫名稱長度在1到50個字符之間',
   'knowledgeBaseDialog.namePattern': '知識庫名稱只能包含中文、英文、數字、空格、下劃線和連字符',
-  'knowledgeBaseDialog.descriptionLength': '知識庫描述不能超過200個字符',
+  'knowledgeBaseDialog.descriptionLength': '知識庫描述不能超過800個字符',
   'knowledgeBaseDialog.nameLengthLimit': '知識庫名稱不能超過50個字符',
-  'knowledgeBaseDialog.descriptionLengthLimit': '知識庫描述不能超過200個字符',
+  'knowledgeBaseDialog.descriptionLengthLimit': '知識庫描述不能超過800個字符',
 
   // 知識庫管理頁面查看按鈕文本
   'knowledgeBaseManagement.view': '管理文件',

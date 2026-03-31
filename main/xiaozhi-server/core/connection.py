@@ -9,6 +9,7 @@ import asyncio
 import threading
 import traceback
 import subprocess
+import random
 import websockets
 
 from core.utils.util import (
@@ -43,8 +44,49 @@ from config.manage_api_client import DeviceNotFoundException, DeviceBindExceptio
 from core.utils.prompt_manager import PromptManager
 from core.utils.voiceprint_provider import VoiceprintProvider
 from core.utils import textUtils
+from core.demo_story.prompt_builder import (
+    build_demo_story_prompts,
+    build_demo_story_begin_stage_prompts,
+    build_demo_story_followup_prompts,
+)
+from core.demo_story.knowledge import DemoStoryKnowledgeRetriever
+from core.demo_story.parser import (
+    parse_demo_story_response,
+    parse_demo_story_stage_response,
+    format_demo_story_display_text,
+)
+from core.demo_action_v1.engine import DemoActionV1Engine
 
 TAG = __name__
+FORCE_EMIT_MOTION_LABEL = True  # 调试用：强制下发情绪/动作文案（含 action_state）
+
+
+DEMO_STAGE_CN_TO_EN = {
+    "\u5f00\u573a\u95ee\u5019": "opening_greeting",
+    "\u6545\u4e8b\u5f00\u59cb": "story_start",
+    "\u6545\u4e8b\u91cd\u70b9": "story_focus",
+    "\u6545\u4e8b\u7ed3\u5c3e": "story_ending",
+    "\u518d\u89c1": "goodbye",
+}
+DEMO_STAGE_EN_TO_CN = {v: k for k, v in DEMO_STAGE_CN_TO_EN.items()}
+
+DEMO_HEAD_CN_TO_EN = {
+    "\u62ac\u5934": "raise_head",
+    "\u4f4e\u5934": "lower_head",
+    "\u5de6\u8f6c": "turn_left",
+    "\u53f3\u8f6c": "turn_right",
+    "\u56de\u6b63": "center",
+    "\u8f7b\u70b9\u5934": "light_nod",
+}
+DEMO_HEAD_EN_TO_CN = {v: k for k, v in DEMO_HEAD_CN_TO_EN.items()}
+
+DEMO_HAND_CN_TO_EN = {
+    "\u8f7b\u62ac": "slight_lift",
+    "\u5c55\u5f00": "open_out",
+    "\u8f7b\u6325": "light_wave",
+    "\u653e\u4e0b": "lower",
+}
+DEMO_HAND_EN_TO_CN = {v: k for k, v in DEMO_HAND_CN_TO_EN.items()}
 
 auto_import_modules("plugins_func.functions")
 
@@ -94,6 +136,10 @@ class ConnectionHandler:
         self.client_abort = False
         self.client_is_speaking = False
         self.client_listen_mode = "auto"
+
+        # demo_story 快速开场句，避免重复
+        self._last_demo_story_opening = None
+        self._demo_story_action_seq = 0
 
         # 线程任务相关
         self.loop = None  # 在 handle_connection 中获取运行中的事件循环
@@ -172,6 +218,14 @@ class ConnectionHandler:
         # 初始化提示词管理器
         self.prompt_manager = PromptManager(self.config, self.logger)
 
+        # demo story mode state
+        self.demo_story_cfg = {}
+        self.demo_story_session_mode = "default"
+        self._demo_story_history_report_mode = False
+        self._demo_story_history_full_text = None
+        self.demo_action_v1_engine = None
+        self._init_demo_story_mode(reset_session=True)
+
         # 知识库强制检索配置（按智能体）
         if "knowledge_force" not in self.config:
             self.config["knowledge_force"] = {"enabled": False}
@@ -193,6 +247,15 @@ class ConnectionHandler:
             self.logger.bind(tag=TAG).info(
                 f"{self.client_ip} conn - Headers: {self.headers}"
             )
+            try:
+                self.logger.bind(tag=TAG).info(
+                    "motion_debug: file=%s read_config_from_api=%s dialogue_motion=%s",
+                    __file__,
+                    self.read_config_from_api,
+                    json.dumps(self.config.get("dialogue_motion", {}), ensure_ascii=False),
+                )
+            except Exception:
+                pass
 
             self.device_id = self.headers.get("device-id", None)
 
@@ -685,6 +748,9 @@ class ConnectionHandler:
         if private_config.get("context_providers", None) is not None:
             self.config["context_providers"] = private_config["context_providers"]
 
+        if private_config.get("demo_story_mode", None) is not None:
+            self.config["demo_story_mode"] = private_config["demo_story_mode"]
+
         # 使用 run_in_executor 在线程池中执行 initialize_modules，避免阻塞主循环
         try:
             modules = await self.loop.run_in_executor(
@@ -714,6 +780,8 @@ class ConnectionHandler:
             self.intent = modules["intent"]
         if modules.get("memory", None) is not None:
             self.memory = modules["memory"]
+
+        self._init_demo_story_mode(reset_session=False)
 
     def _extract_force_kb_switch(self, prompt_text):
         """
@@ -896,6 +964,563 @@ class ConnectionHandler:
         if hasattr(self, "loop") and self.loop:
             asyncio.run_coroutine_threadsafe(self.func_handler._initialize(), self.loop)
 
+    def _get_demo_story_mode_config(self):
+        cfg = self.config.get("demo_story_mode", {})
+        return cfg if isinstance(cfg, dict) else {}
+
+    def _init_demo_story_mode(self, reset_session=False):
+        self.demo_story_cfg = self._get_demo_story_mode_config()
+        default_mode = self.demo_story_cfg.get("default_session_mode", "default")
+        if default_mode not in ("default", "xuyang_demo"):
+            default_mode = "default"
+        if reset_session or not getattr(self, "demo_story_session_mode", None):
+            self.demo_story_session_mode = default_mode
+
+
+    def _get_demo_action_v1_config(self):
+        cfg = self._get_demo_story_mode_config()
+        action_v1 = cfg.get("action_v1", {}) if isinstance(cfg.get("action_v1"), dict) else {}
+        if not isinstance(action_v1, dict):
+            action_v1 = {}
+        return action_v1
+
+    def _get_demo_story_action_lead_ms(self):
+        cfg = self._get_demo_action_v1_config()
+        v11 = cfg.get("v1_1", {}) if isinstance(cfg.get("v1_1"), dict) else {}
+        lead_ms = v11.get("action_lead_ms", 300)
+        try:
+            lead_ms = int(lead_ms or 0)
+        except Exception:
+            lead_ms = 300
+        return max(0, min(1000, lead_ms))
+
+    def _get_demo_story_ending_followup(self):
+        cfg = self._get_demo_action_v1_config()
+        v11 = cfg.get("v1_1", {}) if isinstance(cfg.get("v1_1"), dict) else {}
+        ending = v11.get("ending_followup", {}) if isinstance(v11.get("ending_followup"), dict) else {}
+        enabled = bool(ending.get("enabled", True))
+        text = str(ending.get("text") or "要不要听同主题下一篇？").strip()
+        if text and not text.endswith(("？", "?", "。", "！", "!")):
+            text = text + "？"
+        return enabled, text
+
+    def _apply_demo_story_v11_ending_followup(self, stages):
+        if not isinstance(stages, list) or not stages:
+            return stages
+        enabled, ask_text = self._get_demo_story_ending_followup()
+        if not enabled or not ask_text:
+            return stages
+
+        for item in reversed(stages):
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("stage", "")).strip() != "再见":
+                continue
+            base_text = str(item.get("text", "") or "").strip()
+            if ask_text in base_text:
+                return stages
+            item["text"] = f"{ask_text}{base_text}" if base_text else ask_text
+            break
+        return stages
+
+    def _get_demo_action_v1_engine(self):
+        cfg = self._get_demo_action_v1_config()
+        if not bool(cfg.get("enabled", False)):
+            return None
+
+        if self.demo_action_v1_engine is not None:
+            return self.demo_action_v1_engine
+
+        file_path = str(cfg.get("config_file") or "core/demo_action_v1/demo_action_v1.yaml").strip()
+        if not os.path.isabs(file_path):
+            file_path = os.path.join(os.getcwd(), file_path)
+
+        try:
+            self.demo_action_v1_engine = DemoActionV1Engine.from_yaml(file_path, logger=self.logger)
+            self.logger.bind(tag=TAG).info(f"demo_action_v1 loaded: {file_path}")
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(f"demo_action_v1 load failed: {e}")
+            self.demo_action_v1_engine = None
+        return self.demo_action_v1_engine
+
+    def _split_demo_story_sentences(self, text):
+        return DemoActionV1Engine.split_sentences(text)
+
+    def is_demo_story_feature_enabled(self):
+        return bool(self._get_demo_story_mode_config().get("enabled", False))
+
+    def get_demo_story_session_mode(self):
+        mode = getattr(self, "demo_story_session_mode", "default")
+        if mode not in ("default", "xuyang_demo"):
+            return "default"
+        return mode
+
+    def set_demo_story_session_mode(self, mode):
+        previous_mode = self.get_demo_story_session_mode()
+        mode = (mode or "").strip().lower()
+        if mode not in ("default", "xuyang_demo"):
+            mode = "default"
+        self.demo_story_session_mode = mode
+
+        if previous_mode != mode:
+            mode_state = "enter" if mode == "xuyang_demo" else "exit"
+            self._emit_demo_story_mode_event(mode_state)
+        return mode
+
+    def _normalize_demo_story_stage_label(self, stage):
+        stage = str(stage or "").strip()
+        if not stage:
+            return ""
+        return DEMO_STAGE_CN_TO_EN.get(stage, stage)
+
+    def _normalize_demo_story_head_label(self, head):
+        head = str(head or "").strip()
+        if not head:
+            return ""
+        return DEMO_HEAD_CN_TO_EN.get(head, head)
+
+    def _normalize_demo_story_hand_label(self, hand):
+        hand = str(hand or "").strip()
+        if not hand:
+            return ""
+        return DEMO_HAND_CN_TO_EN.get(hand, hand)
+
+    def _demo_story_stage_display(self, stage):
+        stage = self._normalize_demo_story_stage_label(stage)
+        if not stage:
+            return "????"
+        return DEMO_STAGE_EN_TO_CN.get(stage, stage)
+
+    def _demo_story_head_display(self, head):
+        head = self._normalize_demo_story_head_label(head)
+        return DEMO_HEAD_EN_TO_CN.get(head, head)
+
+    def _demo_story_hand_display(self, hand):
+        hand = self._normalize_demo_story_hand_label(hand)
+        return DEMO_HAND_EN_TO_CN.get(hand, hand)
+
+    def _next_demo_story_action_seq(self):
+        self._demo_story_action_seq = int(getattr(self, "_demo_story_action_seq", 0) or 0) + 1
+        return self._demo_story_action_seq
+
+    def _emit_demo_story_mode_event(self, mode_state):
+        if mode_state not in ("enter", "exit"):
+            return
+        if not self.websocket or not self.loop:
+            return
+
+        message = {
+            "type": "mode",
+            "session_id": self.session_id,
+            "mode": "demo_story",
+            "state": mode_state,
+        }
+
+        async def _send_msg():
+            await self.websocket.send(json.dumps(message, ensure_ascii=False))
+
+        try:
+            asyncio.run_coroutine_threadsafe(_send_msg(), self.loop)
+            self.logger.bind(tag=TAG).info(f"demo_story mode event: state={mode_state}")
+        except Exception as e:
+            self.logger.bind(tag=TAG).debug(f"emit demo_story mode failed: {e}")
+
+    def is_demo_story_active(self):
+        return self.is_demo_story_feature_enabled() and self.get_demo_story_session_mode() == "xuyang_demo"
+
+    def _map_demo_story_stage_action(self, stage_payload):
+        stage = self._normalize_demo_story_stage_label((stage_payload or {}).get("stage", ""))
+        stage_map = {
+            "opening_greeting": ("happy", "wave", "demo_story_greeting"),
+            "story_start": ("neutral", "idle", "demo_story_begin"),
+            "story_focus": ("happy", "happy", "demo_story_focus"),
+            "story_ending": ("neutral", "idle", "demo_story_ending"),
+            "goodbye": ("happy", "wave", "demo_story_goodbye"),
+        }
+        emotion, action_state, action_name = stage_map.get(
+            stage, ("neutral", "idle", "demo_story_stage")
+        )
+
+        left_hand = self._normalize_demo_story_hand_label((stage_payload or {}).get("left_hand", ""))
+        right_hand = self._normalize_demo_story_hand_label((stage_payload or {}).get("right_hand", ""))
+        if left_hand == "light_wave" or right_hand == "light_wave":
+            emotion, action_state = "happy", "wave"
+
+        head = self._normalize_demo_story_head_label((stage_payload or {}).get("head", ""))
+        if head == "light_nod" and stage in {"story_focus", "story_ending"}:
+            emotion, action_state = "happy", "happy"
+
+        return emotion, action_state, action_name
+
+    def _format_demo_story_action_text(self, stage_payload):
+        stage = self._demo_story_stage_display((stage_payload or {}).get("stage", ""))
+        parts = []
+        head = self._demo_story_head_display((stage_payload or {}).get("head", ""))
+        left_hand = self._demo_story_hand_display((stage_payload or {}).get("left_hand", ""))
+        right_hand = self._demo_story_hand_display((stage_payload or {}).get("right_hand", ""))
+        if head:
+            parts.append(f"?{head}")
+        if left_hand:
+            parts.append(f"??{left_hand}")
+        if right_hand:
+            parts.append(f"??{right_hand}")
+        if not parts:
+            return f"????{stage}"
+        return f"????{stage}?{'?'.join(parts)}"
+
+    def _estimate_demo_story_stage_delay_ms(self, stage_text):
+        text_len = len((stage_text or "").strip())
+        # 简单估算：每字约180ms + 600ms缓冲，限制在[1200, 4500]
+        return max(1200, min(4500, int(text_len * 180 + 600)))
+
+    def _emit_demo_story_stage_action_event(self, stage_payload, delay_ms=0):
+        cfg = self._get_demo_story_mode_config()
+        action_cfg = cfg.get("action", {}) if isinstance(cfg.get("action"), dict) else {}
+        if not bool(action_cfg.get("send_stage_action_event", True)):
+            return
+        if not self.websocket or not self.loop:
+            return
+
+        normalized_stage_payload = {
+            "stage": self._normalize_demo_story_stage_label((stage_payload or {}).get("stage", "")),
+            "head": self._normalize_demo_story_head_label((stage_payload or {}).get("head", "")),
+            "left_hand": self._normalize_demo_story_hand_label((stage_payload or {}).get("left_hand", "")),
+            "right_hand": self._normalize_demo_story_hand_label((stage_payload or {}).get("right_hand", "")),
+        }
+
+        emotion, action_state, action_name = self._map_demo_story_stage_action(normalized_stage_payload)
+        message = {
+            "type": "action",
+            "session_id": self.session_id,
+            "source": "demo_story",
+            "stage": normalized_stage_payload.get("stage"),
+            "head": normalized_stage_payload.get("head"),
+            "left_hand": normalized_stage_payload.get("left_hand"),
+            "right_hand": normalized_stage_payload.get("right_hand"),
+            "emotion": emotion,
+            "action_state": action_state,
+            "action": action_name,
+            "tool": "demo_story",
+            "state": "planned",
+            "delay_ms": int(delay_ms or 0),
+            "seq": self._next_demo_story_action_seq(),
+        }
+
+        async def _send_msg():
+            if delay_ms and delay_ms > 0:
+                await asyncio.sleep(float(delay_ms) / 1000.0)
+            await self.websocket.send(json.dumps(message, ensure_ascii=False))
+
+            # 额外下发一条 llm 文本到聊天区，确保网页端可见动作提示（兼容旧前端）
+            action_text = self._format_demo_story_action_text(normalized_stage_payload)
+            llm_msg = {
+                "type": "llm",
+                "sub_type": "demo_story_action",
+                "text": action_text,
+                "session_id": self.session_id,
+            }
+            await self.websocket.send(json.dumps(llm_msg, ensure_ascii=False))
+
+        try:
+            self.logger.bind(tag=TAG).info(
+                f"demo_story动作触发: stage={message.get('stage')} action_state={action_state} delay_ms={int(delay_ms or 0)}"
+            )
+            fut = asyncio.run_coroutine_threadsafe(_send_msg(), self.loop)
+            if delay_ms and delay_ms > 0:
+                self.logger.bind(tag=TAG).info(
+                    f"demo_story动作已计划: stage={message.get('stage')} action_state={action_state} delay_ms={int(delay_ms or 0)}"
+                )
+                return
+
+            fut.result(timeout=2)
+            self.logger.bind(tag=TAG).info(
+                f"demo_story动作下发: stage={message.get('stage')} action_state={action_state} delay_ms={int(delay_ms or 0)}"
+            )
+        except Exception as e:
+            self.logger.bind(tag=TAG).debug(f"emit demo_story action failed: {e}")
+
+    def _build_demo_story_fast_opening_stage(self):
+        cfg = self._get_demo_story_mode_config()
+        cfg_texts = cfg.get("fast_opening_texts", []) if isinstance(cfg, dict) else []
+        text_candidates = []
+        if isinstance(cfg_texts, list):
+            text_candidates = [str(t).strip() for t in cfg_texts if str(t).strip()]
+
+        if len(text_candidates) < 5:
+            text_candidates = [
+                "好呀，我马上给你讲。",
+                "没问题，我这就开始。",
+                "好啊，我给你讲一个。",
+                "来，我现在就讲给你听。",
+                "好，故事马上开始。",
+                "当然可以，我马上开讲。",
+                "好呀，我们现在就开始。",
+                "可以，我先给你开个头。",
+                "好嘞，我先讲第一段。",
+                "收到，我马上带你进入故事。",
+                "好，我先讲个开场。",
+                "没问题，我们这就进入故事。",
+                "行，我这就讲给你听。",
+                "好呀，故事现在开始。",
+                "可以，我马上给你讲起。",
+            ]
+
+        if len(text_candidates) > 1 and self._last_demo_story_opening in text_candidates:
+            candidates = [t for t in text_candidates if t != self._last_demo_story_opening]
+        else:
+            candidates = text_candidates
+
+        opening_text = random.choice(candidates or text_candidates)
+        self._last_demo_story_opening = opening_text
+
+        return {
+            "stage": "opening_greeting",
+            "text": opening_text,
+            "head": "raise_head",
+            "left_hand": "lower",
+            "right_hand": "light_wave",
+        }
+
+    def _enqueue_demo_story_stage(self, stage):
+        stage = stage if isinstance(stage, dict) else {}
+        stage_name = str(stage.get("stage", "")).strip()
+        stage_text = str(stage.get("text", "") or "").strip()
+
+        action_engine = self._get_demo_action_v1_engine()
+        if action_engine and stage_text:
+            sentences = self._split_demo_story_sentences(stage_text)
+            if not sentences:
+                sentences = [stage_text]
+
+            # v1策略：每个阶段只触发一次动作；文本仍可按句分片输出
+            stage_action = action_engine.resolve(
+                stage=stage_name,
+                text=sentences[0],
+                is_stage_first_sentence=True,
+                is_story_last_sentence=stage_name == "再见",
+            )
+            stage_payload = dict(stage)
+            stage_payload["text"] = stage_text
+            stage_payload["head"] = stage_action.get("head", stage_payload.get("head", ""))
+            stage_payload["left_hand"] = stage_action.get("left_hand", stage_payload.get("left_hand", ""))
+            stage_payload["right_hand"] = stage_action.get("right_hand", stage_payload.get("right_hand", ""))
+
+            stage_marker = {
+                "source": "demo_story_stage",
+                "stage_payload": stage_payload,
+            }
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=self.sentence_id,
+                    sentence_type=SentenceType.MIDDLE,
+                    content_type=ContentType.ACTION,
+                    content_detail=json.dumps(stage_marker, ensure_ascii=False),
+                )
+            )
+
+            for sentence_text in sentences:
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=self.sentence_id,
+                        sentence_type=SentenceType.MIDDLE,
+                        content_type=ContentType.TEXT,
+                        content_detail=sentence_text,
+                    )
+                )
+            return
+
+        stage_marker = {
+            "source": "demo_story_stage",
+            "stage_payload": stage,
+        }
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=self.sentence_id,
+                sentence_type=SentenceType.MIDDLE,
+                content_type=ContentType.ACTION,
+                content_detail=json.dumps(stage_marker, ensure_ascii=False),
+            )
+        )
+
+        if stage_text:
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=self.sentence_id,
+                    sentence_type=SentenceType.MIDDLE,
+                    content_type=ContentType.TEXT,
+                    content_detail=stage_text,
+                )
+            )
+        else:
+            self._emit_demo_story_stage_action_event(stage, delay_ms=0)
+
+    def _format_demo_story_history_text(self, stages):
+        texts = []
+        for item in stages or []:
+            text = str((item or {}).get("text", "")).strip()
+            if text:
+                texts.append(text)
+        return "\n".join(texts).strip()
+
+    def _arm_demo_story_history_report(self, history_text):
+        history_text = (history_text or "").strip()
+        if not history_text:
+            self._demo_story_history_report_mode = False
+            self._demo_story_history_full_text = None
+            return
+        self._demo_story_history_report_mode = True
+        self._demo_story_history_full_text = history_text
+
+    def _chat_demo_story(self, query):
+        cfg = self._get_demo_story_mode_config()
+        assistant_name = (cfg.get("assistant_name") or "\u5c0f\u667a").strip()
+        max_chars = int(cfg.get("max_chars_per_stage", 120) or 120)
+        max_chars = max(110, min(max_chars, 180))
+        preferred_themes = cfg.get("default_theme_priority", ["\u6559\u80b2", "\u4eba\u751f", "\u6210\u957f"])
+        safety_cfg = cfg.get("safety", {}) if isinstance(cfg.get("safety"), dict) else {}
+        require_evidence = bool(safety_cfg.get("require_evidence", True))
+
+        self.llm_finish_task = False
+        self.sentence_id = str(uuid.uuid4().hex)
+        self.dialogue.put(Message(role="user", content=query))
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=self.sentence_id,
+                sentence_type=SentenceType.FIRST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        action_engine = self._get_demo_action_v1_engine()
+        if action_engine:
+            action_engine.reset_story()
+        fast_opening_stage = self._build_demo_story_fast_opening_stage()
+        self._enqueue_demo_story_stage(fast_opening_stage)
+        story_begin_stage = None
+        story_begin_sent = False
+
+        try:
+            knowledge_cfg = cfg.get("knowledge", {}) if isinstance(cfg.get("knowledge"), dict) else {}
+            retriever = DemoStoryKnowledgeRetriever(knowledge_cfg, self.logger)
+            evidence = retriever.retrieve(self, query)
+
+            if require_evidence and not evidence.get("found"):
+                stages = parse_demo_story_response("", max_chars_per_stage=max_chars, evidence_found=False)
+            else:
+                begin_system_prompt, begin_user_prompt = build_demo_story_begin_stage_prompts(
+                    assistant_name=assistant_name,
+                    user_query=query,
+                    evidence_text=evidence.get("text", ""),
+                    evidence_found=bool(evidence.get("found")),
+                    max_chars_per_stage=max_chars,
+                    preferred_themes=preferred_themes,
+                )
+                begin_raw_response = self.llm.response_no_stream(begin_system_prompt, begin_user_prompt)
+                story_begin_stage = parse_demo_story_stage_response(
+                    begin_raw_response,
+                    stage_name="story_start",
+                    max_chars_per_stage=max_chars,
+                    fallback_text="我先从一个具体场景给你讲起。",
+                )
+                self._enqueue_demo_story_stage(story_begin_stage)
+                story_begin_sent = True
+
+                followup_system_prompt, followup_user_prompt = build_demo_story_followup_prompts(
+                    assistant_name=assistant_name,
+                    user_query=query,
+                    evidence_text=evidence.get("text", ""),
+                    evidence_found=bool(evidence.get("found")),
+                    max_chars_per_stage=max_chars,
+                    preferred_themes=preferred_themes,
+                    story_begin_text=story_begin_stage.get("text", ""),
+                )
+                followup_raw_response = self.llm.response_no_stream(followup_system_prompt, followup_user_prompt)
+                stages = [
+                    fast_opening_stage,
+                    story_begin_stage,
+                    parse_demo_story_stage_response(
+                        followup_raw_response,
+                        stage_name="goodbye",
+                        max_chars_per_stage=max_chars,
+                    ),
+                    parse_demo_story_stage_response(
+                        followup_raw_response,
+                        stage_name="故事结尾",
+                        max_chars_per_stage=max_chars,
+                    ),
+                    parse_demo_story_stage_response(
+                        followup_raw_response,
+                        stage_name="再见",
+                        max_chars_per_stage=max_chars,
+                    ),
+                ]
+
+            if not stages:
+                stages = parse_demo_story_response("", max_chars_per_stage=max_chars, evidence_found=False)
+
+            if stages:
+                stages[0] = {
+                    **stages[0],
+                    "text": fast_opening_stage.get("text", ""),
+                    "head": fast_opening_stage.get("head", ""),
+                    "left_hand": fast_opening_stage.get("left_hand", ""),
+                    "right_hand": fast_opening_stage.get("right_hand", ""),
+                }
+
+            stages = self._apply_demo_story_v11_ending_followup(stages)
+            display_text = format_demo_story_display_text(stages)
+            history_text = self._format_demo_story_history_text(stages)
+            self.tts_MessageText = history_text or display_text
+            self.dialogue.put(Message(role="assistant", content=history_text or display_text))
+            self._emit_llm_text_now(history_text or display_text)
+            self._arm_demo_story_history_report(history_text or display_text)
+
+            for index, stage in enumerate(stages):
+                if index == 0:
+                    continue
+                if story_begin_sent and index == 1:
+                    continue
+                self._enqueue_demo_story_stage(stage)
+
+            self.logger.bind(tag=TAG).info(f"demo_story done: mode={self.get_demo_story_session_mode()}")
+            return True
+
+        except Exception as e:
+            self.logger.bind(tag=TAG).error(f"demo_story error: {e}")
+            fallback = parse_demo_story_response("", max_chars_per_stage=max_chars, evidence_found=False)
+            if fallback:
+                fallback[0] = {
+                    **fallback[0],
+                    "text": fast_opening_stage.get("text", ""),
+                    "head": fast_opening_stage.get("head", ""),
+                    "left_hand": fast_opening_stage.get("left_hand", ""),
+                    "right_hand": fast_opening_stage.get("right_hand", ""),
+                }
+                if story_begin_stage:
+                    fallback[1] = story_begin_stage
+            fallback = self._apply_demo_story_v11_ending_followup(fallback)
+            display_text = format_demo_story_display_text(fallback)
+            history_text = self._format_demo_story_history_text(fallback)
+            self.tts_MessageText = history_text or display_text
+            self.dialogue.put(Message(role="assistant", content=history_text or display_text))
+            self._emit_llm_text_now(history_text or display_text)
+            self._arm_demo_story_history_report(history_text or display_text)
+            for index, stage in enumerate(fallback):
+                if index == 0:
+                    continue
+                if story_begin_sent and index == 1:
+                    continue
+                self._enqueue_demo_story_stage(stage)
+            return True
+        finally:
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=self.sentence_id,
+                    sentence_type=SentenceType.LAST,
+                    content_type=ContentType.ACTION,
+                )
+            )
+            self.llm_finish_task = True
+
     def change_system_prompt(self, prompt):
         self.prompt = prompt
         # 更新系统prompt至上下文
@@ -926,13 +1551,41 @@ class ConnectionHandler:
 
     def _should_emit_llm_text(self):
         """是否额外输出 llm 正文到前端。默认关闭，避免与 tts.sentence_start 重复。"""
-        # 强制开启：优先保证前端可见完整文本回复
-        # 重复渲染交给前端去重处理
-        return True
+        motion_cfg = self.config.get("dialogue_motion", {})
+        if isinstance(motion_cfg, dict) and "emit_llm_text" in motion_cfg:
+            return bool(motion_cfg.get("emit_llm_text"))
+        return False
+
+    def _should_trigger_companion_action(self):
+        """是否允许触发设备动作（MCP工具调用等）。默认关闭，避免影响其他智能体/设备。"""
+        motion_cfg = self.config.get("dialogue_motion", {})
+        if isinstance(motion_cfg, dict) and "trigger_companion_action" in motion_cfg:
+            return bool(motion_cfg.get("trigger_companion_action"))
+
+        companion_cfg = self._get_companion_action_config()
+        if "enabled" in companion_cfg:
+            return bool(companion_cfg.get("enabled"))
+
+        return False
+
+    def _emit_llm_text_now(self, text: str) -> None:
+        """在 chat 线程内同步下发 llm 文本，确保在 tts stop 之前可见（受参数控制）。"""
+        if not text or not self._should_emit_llm_text():
+            return
+        if not hasattr(self, "loop") or self.loop is None:
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                textUtils.send_llm_text(self, text), self.loop
+            )
+            # 等待一次 websocket.send 完成，避免 batch 测试在收到 tts stop 后立刻退出导致 miss 文本
+            fut.result(timeout=2)
+        except Exception as e:
+            self.logger.bind(tag=TAG).debug(f"下发LLM文本失败: {e}")
 
     def _resolve_companion_action(self, emotion):
         """根据情绪映射动作配置，返回(tool_name, args, action_name)"""
-        if not self._is_dialogue_motion_enabled():
+        if not self._should_trigger_companion_action():
             return None
 
         cfg = self._get_companion_action_config()
@@ -970,16 +1623,17 @@ class ConnectionHandler:
         return None
 
     async def _send_companion_action_event(
-        self, emotion, action_name, tool_name, state, error=None
+        self, emotion, action_name, tool_name, state, action_state=None, error=None
     ):
         # 强制关闭 action 事件通道，避免客户端将 action 与 llm 动作文案重复渲染
-        return
+        # return
 
         message = {
             "type": "action",
             "session_id": self.session_id,
             "source": "emotion",
             "emotion": emotion,
+            "action_state": action_state,
             "action": action_name,
             "tool": tool_name,
             "state": state,
@@ -989,10 +1643,17 @@ class ConnectionHandler:
 
         try:
             await self.websocket.send(json.dumps(message, ensure_ascii=False))
+            self.logger.bind(tag=TAG).info(
+                "已下发动作事件: action_state=%s emotion=%s action=%s state=%s",
+                action_state,
+                emotion,
+                action_name,
+                state,
+            )
         except Exception as e:
             self.logger.bind(tag=TAG).warning(f"发送动作事件失败: {e}")
 
-    async def trigger_companion_action(self, emotion):
+    async def trigger_companion_action(self, emotion, action_state=None):
         """触发陪伴机器人动作：优先调用设备MCP工具，同时发送动作事件"""
         action_plan = self._resolve_companion_action(emotion)
         if not action_plan:
@@ -1043,12 +1704,15 @@ class ConnectionHandler:
             state = "mcp_unsupported"
 
         await self._send_companion_action_event(
-            emotion, action_name, tool_name, state, error
+            emotion, action_name, tool_name, state, action_state, error
         )
 
     def chat(self, query, depth=0):
         if query is not None:
             self.logger.bind(tag=TAG).info(f"大模型收到用户消息: {query}")
+        if depth == 0 and query is not None and self.is_demo_story_active():
+            return self._chat_demo_story(query)
+
         llm_start_ts = time.time()
         first_chunk_logged = False
         llm_chunk_count = 0
@@ -1136,6 +1800,7 @@ class ConnectionHandler:
         content_arguments = ""
         self.client_abort = False
         emotion_flag = True
+        motion_probe_force_tail = False
         motion_probe_text = ""
         motion_probe_chunks = 0
         for response in llm_responses:
@@ -1176,27 +1841,65 @@ class ConnectionHandler:
                     motion = textUtils.infer_dialogue_action(
                         motion_probe_text, self.dialogue_motion_runtime
                     )
-                    if self._is_dialogue_motion_enabled() and motion.get(
-                        "should_emit", True
+                    defer_motion = (
+                        motion.get("action_state") == "idle"
+                        and motion.get("reason") in ("idle_bias", "mood_negative_idle")
+                    )
+                    motion_enabled = self._is_dialogue_motion_enabled()
+                    emit_action_label = self._should_emit_action_label()
+                    should_emit = motion.get("should_emit", True)
+                    if FORCE_EMIT_MOTION_LABEL:
+                        defer_motion = False
+                        motion_enabled = True
+                        emit_action_label = True
+                        should_emit = True
+                    if (
+                        not defer_motion
+                        and motion_enabled
+                        and should_emit
                     ):
-                        if self._should_emit_action_label():
+                        if emit_action_label:
                             asyncio.run_coroutine_threadsafe(
                                 textUtils.send_emotion(
                                     self,
                                     motion["emoji"],
                                     motion["emotion"],
                                     motion.get("state_cn"),
+                                    motion.get("action_state"),
+                                    True,
                                 ),
                                 self.loop,
                             )
-                        asyncio.run_coroutine_threadsafe(
-                            self.trigger_companion_action(motion["emotion"]),
-                            self.loop,
+                            if FORCE_EMIT_MOTION_LABEL:
+                                self.logger.bind(tag=TAG).info(
+                                    "动作文案强制下发: action_state=%s emotion=%s",
+                                    motion.get("action_state"),
+                                    motion.get("emotion"),
+                                )
+                        if self._should_trigger_companion_action():
+                            asyncio.run_coroutine_threadsafe(
+                                self.trigger_companion_action(
+                                    motion["emotion"], motion.get("action_state")
+                                ),
+                                self.loop,
+                            )
+                    elif not defer_motion:
+                        self.logger.bind(tag=TAG).info(
+                            "动作文案未下发: enabled=%s emit_action_label=%s should_emit=%s action_state=%s emotion=%s",
+                            motion_enabled,
+                            emit_action_label,
+                            should_emit,
+                            motion.get("action_state"),
+                            motion.get("emotion"),
                         )
+                    if defer_motion:
+                        motion_probe_force_tail = True
                     self.logger.bind(tag=TAG).info(
                         f"动作判定: state={motion.get('action_state')} emotion={motion.get('emotion')} "
                         f"confidence={motion.get('confidence')} reason={motion.get('reason')}"
                     )
+                    if defer_motion:
+                        self.logger.bind(tag=TAG).info("动作判定: idle_bias/负向早判，延迟到尾段复判")
                     emotion_flag = False
 
             if content is not None and len(content) > 0:
@@ -1220,24 +1923,51 @@ class ConnectionHandler:
                     )
 
         # 如果整轮回复都较短，循环里尚未触发判定，则在末尾补一次
-        if emotion_flag and motion_probe_text.strip():
+        if (emotion_flag or motion_probe_force_tail) and motion_probe_text.strip():
             motion = textUtils.infer_dialogue_action(
                 motion_probe_text, self.dialogue_motion_runtime
             )
-            if self._is_dialogue_motion_enabled() and motion.get("should_emit", True):
-                if self._should_emit_action_label():
+            motion_enabled = self._is_dialogue_motion_enabled()
+            emit_action_label = self._should_emit_action_label()
+            should_emit = motion.get("should_emit", True)
+            if FORCE_EMIT_MOTION_LABEL:
+                motion_enabled = True
+                emit_action_label = True
+                should_emit = True
+            if motion_enabled and should_emit:
+                if emit_action_label:
                     asyncio.run_coroutine_threadsafe(
                         textUtils.send_emotion(
                             self,
                             motion["emoji"],
                             motion["emotion"],
                             motion.get("state_cn"),
+                            motion.get("action_state"),
+                            True,
                         ),
                         self.loop,
                     )
-                asyncio.run_coroutine_threadsafe(
-                    self.trigger_companion_action(motion["emotion"]),
-                    self.loop,
+                    if FORCE_EMIT_MOTION_LABEL:
+                        self.logger.bind(tag=TAG).info(
+                            "动作文案强制下发(补偿): action_state=%s emotion=%s",
+                            motion.get("action_state"),
+                            motion.get("emotion"),
+                        )
+                if self._should_trigger_companion_action():
+                    asyncio.run_coroutine_threadsafe(
+                        self.trigger_companion_action(
+                            motion["emotion"], motion.get("action_state")
+                        ),
+                        self.loop,
+                    )
+            else:
+                self.logger.bind(tag=TAG).info(
+                    "动作文案未下发(补偿): enabled=%s emit_action_label=%s should_emit=%s action_state=%s emotion=%s",
+                    motion_enabled,
+                    emit_action_label,
+                    should_emit,
+                    motion.get("action_state"),
+                    motion.get("emotion"),
                 )
             self.logger.bind(tag=TAG).info(
                 f"动作判定(补偿): state={motion.get('action_state')} emotion={motion.get('emotion')} "
@@ -1279,11 +2009,7 @@ class ConnectionHandler:
                     text_buff = "".join(response_message)
                     self.tts_MessageText = text_buff
                     self.dialogue.put(Message(role="assistant", content=text_buff))
-                    if self._should_emit_llm_text():
-                        asyncio.run_coroutine_threadsafe(
-                            textUtils.send_llm_text(self, text_buff),
-                            self.loop,
-                        )
+                    self._emit_llm_text_now(text_buff)
                 response_message.clear()
 
                 self.logger.bind(tag=TAG).debug(
@@ -1320,11 +2046,7 @@ class ConnectionHandler:
             text_buff = "".join(response_message)
             self.tts_MessageText = text_buff
             self.dialogue.put(Message(role="assistant", content=text_buff))
-            if self._should_emit_llm_text():
-                asyncio.run_coroutine_threadsafe(
-                    textUtils.send_llm_text(self, text_buff),
-                    self.loop,
-                )
+            self._emit_llm_text_now(text_buff)
         if depth == 0:
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
@@ -1344,6 +2066,11 @@ class ConnectionHandler:
                 f"LLM分片统计: 总分片={llm_chunk_count}, 文本分片={llm_non_empty_chunk_count}, 文本字符={llm_text_char_count}, 工具调用={tool_call_flag}"
             )
 
+        if not first_chunk_logged:
+            self.logger.bind(tag=TAG).warning(
+                f"LLM未返回任何分片，耗时: {time.time() - llm_start_ts:.2f}s"
+            )
+
         return True
 
     def _handle_function_result(self, tool_results, depth):
@@ -1358,11 +2085,7 @@ class ConnectionHandler:
                 text = result.response if result.response else result.result
                 self.tts.tts_one_sentence(self, ContentType.TEXT, content_detail=text)
                 self.dialogue.put(Message(role="assistant", content=text))
-                if text and self._should_emit_llm_text():
-                    asyncio.run_coroutine_threadsafe(
-                        textUtils.send_llm_text(self, text),
-                        self.loop,
-                    )
+                self._emit_llm_text_now(text)
             elif result.action == Action.REQLLM:
                 # 收集需要 LLM 处理的工具
                 need_llm_tools.append((result, tool_call_data))
@@ -1404,11 +2127,6 @@ class ConnectionHandler:
                     )
 
             self.chat(None, depth=depth + 1)
-
-        if not first_chunk_logged:
-            self.logger.bind(tag=TAG).warning(
-                f"LLM未返回任何分片，耗时: {time.time() - llm_start_ts:.2f}s"
-            )
 
     def _report_worker(self):
         """聊天记录上报工作线程"""

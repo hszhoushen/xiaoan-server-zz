@@ -9,10 +9,6 @@ from core.handle.sendAudioHandle import send_stt_message
 from plugins_func.register import register_function, ToolType, ActionResponse, Action
 from core.utils.dialogue import Message
 from core.providers.tts.dto.dto import TTSMessageDTO, SentenceType, ContentType
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from core.connection import ConnectionHandler
 
 TAG = __name__
 
@@ -38,7 +34,7 @@ play_music_function_desc = {
 
 
 @register_function("play_music", play_music_function_desc, ToolType.SYSTEM_CTL)
-def play_music(conn: "ConnectionHandler", song_name: str):
+def play_music(conn, song_name: str):
     try:
         music_intent = (
             f"播放音乐 {song_name}" if song_name != "random" else "随机播放音乐"
@@ -119,12 +115,11 @@ def get_music_files(music_dir, music_ext):
     return music_files, music_file_names
 
 
-def initialize_music_handler(conn: "ConnectionHandler"):
+def initialize_music_handler(conn):
     global MUSIC_CACHE
     if MUSIC_CACHE == {}:
-        plugins_config = conn.config.get("plugins", {})
-        if "play_music" in plugins_config:
-            MUSIC_CACHE["music_config"] = plugins_config["play_music"]
+        if "play_music" in conn.config["plugins"]:
+            MUSIC_CACHE["music_config"] = conn.config["plugins"]["play_music"]
             MUSIC_CACHE["music_dir"] = os.path.abspath(
                 MUSIC_CACHE["music_config"].get("music_dir", "./music")  # 默认路径修改
             )
@@ -146,7 +141,7 @@ def initialize_music_handler(conn: "ConnectionHandler"):
     return MUSIC_CACHE
 
 
-async def handle_music_command(conn: "ConnectionHandler", text):
+async def handle_music_command(conn, text):
     initialize_music_handler(conn)
     global MUSIC_CACHE
 
@@ -192,7 +187,7 @@ def _get_random_play_prompt(song_name):
     return random.choice(prompts)
 
 
-async def play_local_music(conn: "ConnectionHandler", specific_file=None):
+async def play_local_music(conn, specific_file=None):
     global MUSIC_CACHE
     """播放本地音乐文件"""
     try:
@@ -221,14 +216,14 @@ async def play_local_music(conn: "ConnectionHandler", specific_file=None):
         conn.dialogue.put(Message(role="assistant", content=text))
 
         if conn.intent_type == "intent_llm":
-            conn.tts.tts_text_queue.put(
+            conn.tts.enqueue_tts_message(
                 TTSMessageDTO(
                     sentence_id=conn.sentence_id,
                     sentence_type=SentenceType.FIRST,
                     content_type=ContentType.ACTION,
                 )
             )
-        conn.tts.tts_text_queue.put(
+        conn.tts.enqueue_tts_message(
             TTSMessageDTO(
                 sentence_id=conn.sentence_id,
                 sentence_type=SentenceType.MIDDLE,
@@ -236,7 +231,7 @@ async def play_local_music(conn: "ConnectionHandler", specific_file=None):
                 content_detail=text,
             )
         )
-        conn.tts.tts_text_queue.put(
+        conn.tts.enqueue_tts_message(
             TTSMessageDTO(
                 sentence_id=conn.sentence_id,
                 sentence_type=SentenceType.MIDDLE,
@@ -245,7 +240,7 @@ async def play_local_music(conn: "ConnectionHandler", specific_file=None):
             )
         )
         if conn.intent_type == "intent_llm":
-            conn.tts.tts_text_queue.put(
+            conn.tts.enqueue_tts_message(
                 TTSMessageDTO(
                     sentence_id=conn.sentence_id,
                     sentence_type=SentenceType.LAST,

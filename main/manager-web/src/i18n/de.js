@@ -1201,9 +1201,9 @@ export default {
   'knowledgeBaseDialog.nameRequired': 'Bitte Wissensbasis-Namen eingeben',
   'knowledgeBaseDialog.nameLength': 'Wissensbasis-Name-Länge sollte zwischen 1 und 50 Zeichen liegen',
   'knowledgeBaseDialog.namePattern': 'Wissensbasis-Name darf nur Chinesisch, Englisch, Zahlen, Leerzeichen, Unterstriche und Bindestriche enthalten',
-  'knowledgeBaseDialog.descriptionLength': 'Wissensbasis-Beschreibung darf 200 Zeichen nicht überschreiten',
+  'knowledgeBaseDialog.descriptionLength': 'Wissensbasis-Beschreibung darf 800 Zeichen nicht überschreiten',
   'knowledgeBaseDialog.nameLengthLimit': 'Wissensbasis-Name darf 50 Zeichen nicht überschreiten',
-  'knowledgeBaseDialog.descriptionLengthLimit': 'Wissensbasis-Beschreibung darf 200 Zeichen nicht überschreiten',
+  'knowledgeBaseDialog.descriptionLengthLimit': 'Wissensbasis-Beschreibung darf 800 Zeichen nicht überschreiten',
 
   // Knowledge Base Management page new view button text
   'knowledgeBaseManagement.view': 'Dateien verwalten',

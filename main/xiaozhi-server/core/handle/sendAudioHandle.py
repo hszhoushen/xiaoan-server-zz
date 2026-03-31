@@ -1,23 +1,15 @@
 import json
 import time
 import asyncio
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from core.connection import ConnectionHandler
 from core.utils import textUtils
 from core.utils.util import audio_to_data
 from core.providers.tts.dto.dto import SentenceType
 from core.utils.audioRateController import AudioRateController
 
 TAG = __name__
-# 音频帧时长（毫秒）
-AUDIO_FRAME_DURATION = 60
-# 预缓冲包数量，直接发送以减少延迟
-PRE_BUFFER_COUNT = 5
 
 
-async def sendAudioMessage(conn: "ConnectionHandler", sentenceType, audios, text):
+async def sendAudioMessage(conn, sentenceType, audios, text):
     if conn.tts.tts_audio_first_sentence:
         conn.logger.bind(tag=TAG).info(f"发送第一段语音: {text}")
         conn.tts.tts_audio_first_sentence = False
@@ -51,9 +43,9 @@ async def sendAudioMessage(conn: "ConnectionHandler", sentenceType, audios, text
             await conn.close()
 
 
-async def _wait_for_audio_completion(conn: "ConnectionHandler"):
+async def _wait_for_audio_completion(conn):
     """
-    等待音频队列清空并等待预缓冲包播放完成
+    等待音频队列清空
 
     Args:
         conn: 连接对象
@@ -64,19 +56,10 @@ async def _wait_for_audio_completion(conn: "ConnectionHandler"):
             f"等待音频发送完成，队列中还有 {len(rate_controller.queue)} 个包"
         )
         await rate_controller.queue_empty_event.wait()
-
-        # 等待预缓冲包播放完成
-        # 前N个包直接发送，增加2个网络抖动包，需要额外等待它们在客户端播放完成
-        frame_duration_ms = rate_controller.frame_duration
-        pre_buffer_playback_time = (PRE_BUFFER_COUNT + 2) * frame_duration_ms / 1000.0
-        await asyncio.sleep(pre_buffer_playback_time)
-
         conn.logger.bind(tag=TAG).debug("音频发送完成")
 
 
-async def _send_to_mqtt_gateway(
-    conn: "ConnectionHandler", opus_packet, timestamp, sequence
-):
+async def _send_to_mqtt_gateway(conn, opus_packet, timestamp, sequence):
     """
     发送带16字节头部的opus数据包给mqtt_gateway
     Args:
@@ -98,16 +81,14 @@ async def _send_to_mqtt_gateway(
     await conn.websocket.send(complete_packet)
 
 
-async def sendAudio(
-    conn: "ConnectionHandler", audios, frame_duration=AUDIO_FRAME_DURATION
-):
+async def sendAudio(conn, audios, frame_duration=60):
     """
     发送音频包，使用 AudioRateController 进行精确的流量控制
 
     Args:
         conn: 连接对象
         audios: 单个opus包(bytes) 或 opus包列表
-        frame_duration: 帧时长（毫秒），默认使用全局常量AUDIO_FRAME_DURATION
+        frame_duration: 帧时长（毫秒），默认60ms
     """
     if audios is None or len(audios) == 0:
         return
@@ -129,9 +110,7 @@ async def sendAudio(
     )
 
 
-def _get_or_create_rate_controller(
-    conn: "ConnectionHandler", frame_duration, is_single_packet
-):
+def _get_or_create_rate_controller(conn, frame_duration, is_single_packet):
     """
     获取或创建 RateController 和 flow_control
 
@@ -143,27 +122,12 @@ def _get_or_create_rate_controller(
     Returns:
         (rate_controller, flow_control)
     """
-    # 检查是否需要重置控制器
-    need_reset = False
-
-    if not hasattr(conn, "audio_rate_controller"):
-        # 控制器不存在，需要创建
-        need_reset = True
-    else:
-        rate_controller = conn.audio_rate_controller
-
-        # 后台发送任务已停止, 则需要重置
-        if (
-            not rate_controller.pending_send_task
-            or rate_controller.pending_send_task.done()
-        ):
-            need_reset = True
-        # 当sentence_id 变化，需要重置
-        elif (
-            getattr(conn, "audio_flow_control", {}).get("sentence_id")
-            != conn.sentence_id
-        ):
-            need_reset = True
+    # 判断是否需要重置：单包模式且 sentence_id 变化，或者控制器不存在
+    need_reset = (
+        is_single_packet
+        and getattr(conn, "audio_flow_control", {}).get("sentence_id")
+        != conn.sentence_id
+    ) or not hasattr(conn, "audio_rate_controller")
 
     if need_reset:
         # 创建或获取 rate_controller
@@ -187,7 +151,7 @@ def _get_or_create_rate_controller(
     return conn.audio_rate_controller, conn.audio_flow_control
 
 
-def _start_background_sender(conn: "ConnectionHandler", rate_controller, flow_control):
+def _start_background_sender(conn, rate_controller, flow_control):
     """
     启动后台发送循环任务
 
@@ -211,7 +175,7 @@ def _start_background_sender(conn: "ConnectionHandler", rate_controller, flow_co
 
 
 async def _send_audio_with_rate_control(
-    conn: "ConnectionHandler", audio_list, rate_controller, flow_control, send_delay
+    conn, audio_list, rate_controller, flow_control, send_delay
 ):
     """
     使用 rate_controller 发送音频包
@@ -223,14 +187,16 @@ async def _send_audio_with_rate_control(
         flow_control: 流控状态
         send_delay: 固定延迟（秒），-1表示使用动态流控
     """
+    pre_buffer_count = 5
+
     for packet in audio_list:
         if conn.client_abort:
             return
 
         conn.last_activity_time = time.time() * 1000
 
-        # 预缓冲：前N个包直接发送
-        if flow_control["packet_count"] < PRE_BUFFER_COUNT:
+        # 预缓冲：前5个包直接发送
+        if flow_control["packet_count"] < pre_buffer_count:
             await _do_send_audio(conn, packet, flow_control)
             conn.client_is_speaking = True
         elif send_delay > 0:
@@ -243,10 +209,13 @@ async def _send_audio_with_rate_control(
             rate_controller.add_audio(packet)
 
 
-async def _do_send_audio(conn: "ConnectionHandler", opus_packet, flow_control):
+async def _do_send_audio(conn, opus_packet, flow_control):
     """
     执行实际的音频发送
     """
+    if hasattr(conn, "mark_tts_first_packet"):
+        conn.mark_tts_first_packet()
+
     packet_index = flow_control.get("packet_count", 0)
     sequence = flow_control.get("sequence", 0)
 
@@ -264,7 +233,7 @@ async def _do_send_audio(conn: "ConnectionHandler", opus_packet, flow_control):
     flow_control["sequence"] = sequence + 1
 
 
-async def send_tts_message(conn: "ConnectionHandler", state, text=None):
+async def send_tts_message(conn, state, text=None):
     """发送 TTS 状态消息"""
     if text is None and state == "sentence_start":
         return
@@ -286,12 +255,14 @@ async def send_tts_message(conn: "ConnectionHandler", state, text=None):
         await _wait_for_audio_completion(conn)
         # 清除服务端讲话状态
         conn.clearSpeakStatus()
+        if hasattr(conn, "mark_tts_stop"):
+            conn.mark_tts_stop()
 
     # 发送消息到客户端
     await conn.websocket.send(json.dumps(message))
 
 
-async def send_stt_message(conn: "ConnectionHandler", text):
+async def send_stt_message(conn, text):
     """发送 STT 状态消息"""
     end_prompt_str = conn.config.get("end_prompt", {}).get("prompt")
     if end_prompt_str and end_prompt_str == text:

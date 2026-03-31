@@ -1201,9 +1201,9 @@ export default {
   'knowledgeBaseDialog.nameRequired': '请输入知识库名称',
   'knowledgeBaseDialog.nameLength': '知识库名称长度在1到50个字符之间',
   'knowledgeBaseDialog.namePattern': '知识库名称只能包含中文、英文、数字、空格、下划线和连字符',
-  'knowledgeBaseDialog.descriptionLength': '知识库描述不能超过200个字符',
+  'knowledgeBaseDialog.descriptionLength': '知识库描述不能超过800个字符',
   'knowledgeBaseDialog.nameLengthLimit': '知识库名称不能超过50个字符',
-  'knowledgeBaseDialog.descriptionLengthLimit': '知识库描述不能超过200个字符',
+  'knowledgeBaseDialog.descriptionLengthLimit': '知识库描述不能超过800个字符',
 
   // 知识库管理页面新增查看按钮文本
   'knowledgeBaseManagement.view': '管理文件',

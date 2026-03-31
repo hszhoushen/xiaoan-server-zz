@@ -4,10 +4,12 @@ import json
 import queue
 import asyncio
 import traceback
+import threading
 import websockets
 
 from typing import Callable, Any
 from config.logger import setup_logging
+from core.utils import opus_encoder_utils
 from core.utils.util import check_model_key
 from core.providers.tts.base import TTSProviderBase
 from core.utils.tts import MarkdownCleaner, convert_percentage_to_range
@@ -199,10 +201,89 @@ class TTSProvider(TTSProviderBase):
         enable_ws_reuse_value = config.get("enable_ws_reuse", True)
         self.enable_ws_reuse = False if str(enable_ws_reuse_value).lower() == 'false' else True
         self.tts_text = ""
+        self.opus_encoder = opus_encoder_utils.OpusEncoderUtils(
+            sample_rate=16000, channels=1, frame_size_ms=60
+        )
+        self._demo_story_sentence_gate = threading.Event()
+        self._demo_story_sentence_gate.set()
+        self._demo_story_stage_actions = queue.Queue()
 
         model_key_msg = check_model_key("TTS", self.access_token)
         if model_key_msg:
             logger.bind(tag=TAG).error(model_key_msg)
+
+    def _is_demo_story_mode(self):
+        try:
+            return bool(self.conn and hasattr(self.conn, 'is_demo_story_mode_enabled') and self.conn.is_demo_story_mode_enabled())
+        except Exception:
+            return False
+
+    def _wait_demo_story_sentence_gate(self, timeout_sec=18):
+        if not self._is_demo_story_mode():
+            return
+        try:
+            self._demo_story_sentence_gate.wait(timeout=max(1, int(timeout_sec or 18)))
+            self._demo_story_sentence_gate.clear()
+        except Exception:
+            pass
+
+    def _release_demo_story_sentence_gate(self):
+        try:
+            self._demo_story_sentence_gate.set()
+        except Exception:
+            pass
+
+    def _clear_demo_story_stage_actions(self):
+        try:
+            while True:
+                self._demo_story_stage_actions.get_nowait()
+        except queue.Empty:
+            pass
+
+    def _enqueue_demo_story_stage_action_from_detail(self, detail):
+        if not detail:
+            return
+        try:
+            payload = detail
+            if isinstance(detail, str):
+                payload = json.loads(detail)
+            if not isinstance(payload, dict):
+                return
+            if payload.get('source') != 'demo_story_stage':
+                return
+            stage_payload = payload.get('stage_payload')
+            if not isinstance(stage_payload, dict):
+                return
+            self._demo_story_stage_actions.put(stage_payload)
+            logger.bind(tag=TAG).debug(f"demo_story ACTION入队(huoshan): stage={stage_payload.get('stage')}")
+        except Exception as e:
+            logger.bind(tag=TAG).debug(f"解析ACTION标记失败: {e}")
+
+    def _emit_next_demo_story_stage_action(self):
+        try:
+            stage_payload = self._demo_story_stage_actions.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            logger.bind(tag=TAG).debug(f"demo_story ACTION出队(huoshan): stage={stage_payload.get('stage')}")
+            if hasattr(self.conn, '_emit_demo_story_stage_action_event'):
+                self.conn._emit_demo_story_stage_action_event(stage_payload, delay_ms=0)
+        except Exception as e:
+            logger.bind(tag=TAG).debug(f"下发ACTION失败: {e}")
+
+    def _emit_all_demo_story_stage_actions(self, limit=8):
+        for _ in range(max(1, int(limit or 8))):
+            try:
+                stage_payload = self._demo_story_stage_actions.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                logger.bind(tag=TAG).debug(f"demo_story ACTION补发(huoshan): stage={stage_payload.get('stage')}")
+                if hasattr(self.conn, '_emit_demo_story_stage_action_event'):
+                    self.conn._emit_demo_story_stage_action_event(stage_payload, delay_ms=0)
+            except Exception as e:
+                logger.bind(tag=TAG).debug(f"补发ACTION失败: {e}")
+                break
 
     async def open_audio_channels(self, conn):
         try:
@@ -280,6 +361,9 @@ class TTSProvider(TTSProviderBase):
                 if self.conn.client_abort:
                     try:
                         logger.bind(tag=TAG).info("收到打断信息，终止TTS文本处理线程")
+                        self._clear_demo_story_action_queue()
+                        self._clear_demo_story_stage_actions()
+                        self._release_demo_story_sentence_gate()
                         if self.enable_ws_reuse:
                             asyncio.run_coroutine_threadsafe(
                                 self.cancel_session(self.conn.sentence_id),
@@ -309,6 +393,9 @@ class TTSProvider(TTSProviderBase):
                         )
                         future.result()
                         self.before_stop_play_files.clear()
+                        self._clear_demo_story_action_queue()
+                        self._clear_demo_story_stage_actions()
+                        self._release_demo_story_sentence_gate()
                         logger.bind(tag=TAG).debug("TTS会话启动成功")
                     except Exception as e:
                         logger.bind(tag=TAG).error(f"启动TTS会话失败: {str(e)}")
@@ -317,6 +404,7 @@ class TTSProvider(TTSProviderBase):
                 elif ContentType.TEXT == message.content_type:
                     if message.content_detail:
                         try:
+                            self._wait_demo_story_sentence_gate(timeout_sec=18)
                             logger.bind(tag=TAG).debug(
                                 f"开始发送TTS文本: {message.content_detail}"
                             )
@@ -327,8 +415,12 @@ class TTSProvider(TTSProviderBase):
                             future.result()
                             logger.bind(tag=TAG).debug("TTS文本发送成功")
                         except Exception as e:
+                            self._release_demo_story_sentence_gate()
                             logger.bind(tag=TAG).error(f"发送TTS文本失败: {str(e)}")
                             continue
+
+                elif ContentType.ACTION == message.content_type:
+                    self._enqueue_demo_story_stage_action_from_detail(message.content_detail)
 
                 elif ContentType.FILE == message.content_type:
                     logger.bind(tag=TAG).info(
@@ -484,6 +576,7 @@ class TTSProvider(TTSProviderBase):
             except:
                 pass
             self.ws = None
+        self._release_demo_story_sentence_gate()
 
     async def _start_monitor_tts_response(self):
         """监听TTS响应 - 长期运行"""
@@ -506,15 +599,18 @@ class TTSProvider(TTSProviderBase):
                         if res.optional.event in [EVENT_SessionCanceled, EVENT_SessionFailed, EVENT_SessionFinished]:
                             logger.bind(tag=TAG).debug(f"收到残余下行结束响应重置会话状态～～")
                             self.activate_session = False
+                            self._release_demo_story_sentence_gate()
                         continue
 
                     if res.optional.event == EVENT_SessionCanceled:
                         logger.bind(tag=TAG).debug(f"释放服务端资源成功～～")
                         self.activate_session = False
+                        self._release_demo_story_sentence_gate()
                     elif res.optional.event == EVENT_TTSSentenceStart:
                         json_data = json.loads(res.payload.decode("utf-8"))
                         self.tts_text = json_data.get("text", "")
                         logger.bind(tag=TAG).debug(f"句子语音生成开始: {self.tts_text}")
+                        self._emit_next_demo_story_stage_action()
                         self.tts_audio_queue.put(
                             (SentenceType.FIRST, [], self.tts_text)
                         )
@@ -525,9 +621,13 @@ class TTSProvider(TTSProviderBase):
                         self.wav_to_opus_data_audio_raw_stream(res.payload, callback=self.handle_opus)
                     elif res.optional.event == EVENT_TTSSentenceEnd:
                         logger.bind(tag=TAG).info(f"句子语音生成成功：{self.tts_text}")
+                        self._release_demo_story_sentence_gate()
                     elif res.optional.event == EVENT_SessionFinished:
                         logger.bind(tag=TAG).debug(f"会话结束～～")
                         self.activate_session = False
+                        self._release_demo_story_sentence_gate()
+                        self._emit_all_demo_story_stage_actions(limit=8)
+                        self._clear_demo_story_stage_actions()
                         self._process_before_stop_play_files()
                         # 非复用模式下，会话结束后发送 FinishConnection
                         if not self.enable_ws_reuse:
@@ -551,6 +651,8 @@ class TTSProvider(TTSProviderBase):
         # 监听任务退出时清理引用
         finally:
             self.activate_session = False
+            self._release_demo_story_sentence_gate()
+            self._clear_demo_story_stage_actions()
             self._monitor_task = None
 
     async def send_event(

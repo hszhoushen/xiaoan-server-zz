@@ -1,7 +1,7 @@
 // 音频播放模块
-import BlockingQueue from '../../utils/blocking-queue.js?v=0205';
-import { log } from '../../utils/logger.js?v=0205';
-import { createStreamingContext } from './stream-context.js?v=0205';
+import BlockingQueue from '../../utils/blocking-queue.js?v=0318';
+import { log } from '../../utils/logger.js?v=0318';
+import { createStreamingContext } from './stream-context.js?v=0318';
 
 // 音频播放器类
 export class AudioPlayer {
@@ -18,6 +18,7 @@ export class AudioPlayer {
         this.streamingContext = null;
         this.queue = new BlockingQueue();
         this.isPlaying = false;
+        this.audioUnlockBound = false;
     }
 
     // 获取或创建AudioContext
@@ -28,8 +29,37 @@ export class AudioPlayer {
                 latencyHint: 'interactive'
             });
             log('创建音频上下文，采样率: ' + this.SAMPLE_RATE + 'Hz', 'debug');
+            this.audioContext.onstatechange = () => {
+                log(`AudioContext状态: ${this.audioContext.state}`, 'info');
+            };
         }
         return this.audioContext;
+    }
+
+    async ensureAudioContextRunning(trigger = 'unknown') {
+        const ctx = this.getAudioContext();
+        if (ctx.state === 'suspended') {
+            try {
+                await ctx.resume();
+                log(`音频上下文已恢复(${trigger})`, 'success');
+            } catch (error) {
+                log(`音频上下文恢复失败(${trigger}): ${error.message}`, 'warning');
+            }
+        }
+        return ctx;
+    }
+
+    bindAudioUnlockEvents() {
+        if (this.audioUnlockBound) return;
+        this.audioUnlockBound = true;
+
+        const unlock = () => {
+            this.ensureAudioContextRunning('user_gesture').catch(() => { });
+        };
+
+        ['pointerdown', 'touchstart', 'keydown'].forEach((eventName) => {
+            window.addEventListener(eventName, unlock, { passive: true });
+        });
     }
 
     // 初始化Opus解码器
@@ -183,7 +213,7 @@ export class AudioPlayer {
     // 播放已缓冲的音频
     async playBufferedAudio() {
         try {
-            this.audioContext = this.getAudioContext();
+            this.audioContext = await this.ensureAudioContextRunning('playBufferedAudio');
 
             if (!this.opusDecoder) {
                 log('初始化Opus解码器...', 'info');
@@ -223,6 +253,8 @@ export class AudioPlayer {
     // 添加音频数据到队列
     enqueueAudioData(opusData) {
         if (opusData.length > 0) {
+            // 在收到音频包时兜底恢复音频上下文（应对浏览器自动播放策略）
+            this.ensureAudioContextRunning('enqueue').catch(() => { });
             this.queue.enqueue(opusData);
         } else {
             log('收到空音频数据帧，可能是结束标志', 'warning');
@@ -245,6 +277,8 @@ export class AudioPlayer {
 
     // 启动播放系统
     async start() {
+        this.bindAudioUnlockEvents();
+        await this.ensureAudioContextRunning('start');
         await this.preload();
         this.playBufferedAudio();
         this.startAudioBuffering();
